@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=third_party/dav1d/LICENSE");
     println!("cargo:rerun-if-env-changed=VCPKG_ROOT");
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
+    println!("cargo:rerun-if-env-changed=CARGO_BUILD_BUILD_DIR");
     println!("cargo:rerun-if-changed=assets/viewer_icon.ico");
     println!("cargo:rerun-if-changed=assets/viewer_icon.png");
 
@@ -111,10 +112,12 @@ fn maybe_copy_ffmpeg_runtime_dlls() {
         );
     }
 
-    // OUT_DIR is authoritative even when Cargo is invoked with
-    // `--target-dir`; walking from `.../<profile>/build/<pkg>/out` keeps the
-    // runtime beside the executable in both the default and custom target
-    // directories.
+    // Keep runtime DLLs beside final artifacts. Cargo does not expose a
+    // `--target-dir` CLI override to build scripts, so when the build and
+    // target directories are the same, locate Cargo's documented profile
+    // directory in OUT_DIR instead of relying on its internal depth. If the
+    // build directory is separated, CARGO_TARGET_DIR must identify the final
+    // artifact directory explicitly.
     let destination_dir = runtime_destination_dir(&profile);
     // ff-sys still requires avfilter.lib at link time, but the release
     // executable does not import avfilter-*.dll. The runtime closure is:
@@ -233,21 +236,44 @@ fn maybe_copy_ffmpeg_runtime_dlls() {
 }
 
 fn runtime_destination_dir(profile: &str) -> PathBuf {
-    env::var_os("OUT_DIR")
-        .map(PathBuf::from)
-        .and_then(|out_dir| {
-            out_dir
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_else(|| {
-            let target_dir = env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("target"));
-            target_dir.join(profile)
-        })
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is required"));
+    let target_dir = if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR") {
+        let target_dir = PathBuf::from(target_dir);
+        if target_dir.is_absolute() {
+            target_dir
+        } else {
+            manifest_dir.join(target_dir)
+        }
+    } else {
+        if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+            panic!(
+                "CARGO_BUILD_BUILD_DIR separates intermediate files from final artifacts, but Cargo does not expose a --target-dir CLI override to build scripts; set CARGO_TARGET_DIR to the final artifact directory"
+            );
+        }
+
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is required"));
+        let profile_dir = out_dir
+            .ancestors()
+            .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(profile))
+            .unwrap_or_else(|| {
+                panic!(
+                    "could not locate Cargo profile directory {profile:?} in OUT_DIR {}",
+                    out_dir.display()
+                )
+            });
+        profile_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                panic!(
+                    "could not locate Cargo target directory above profile directory {}",
+                    profile_dir.display()
+                )
+            })
+    };
+
+    target_dir.join(profile)
 }
 
 fn candidate_dav1d_dll_paths() -> Vec<PathBuf> {

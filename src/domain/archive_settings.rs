@@ -3,7 +3,10 @@
 //! 見開き、表紙ブランク、読書状態などを `%LOCALAPPDATA%\cbz-viewer\book_state.json` へ保存する。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use crate::domain::app_settings::{ReadingDirection, ViewerQuality};
 use crate::util::archive_path::is_supported_image_path;
@@ -35,7 +38,9 @@ pub enum SpreadMode {
 }
 
 /// 本単位の Library 表紙画像の生成元。ページ番号は Viewer の論理 index。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverSetting {
     #[default]
@@ -258,73 +263,131 @@ struct BookStateEnvelope {
 
 // ── SettingsStore ─────────────────────────────────────────────────────────────
 
+enum PendingField {
+    CoverBlank(bool),
+    CoverSetting(CoverSetting),
+    SpreadMode(SpreadMode),
+    Slideshow(f32),
+    Quality(Option<ViewerQuality>),
+    Direction(Option<ReadingDirection>),
+}
+impl PendingField {
+    fn apply(&self, settings: &mut FileSettings) {
+        match self {
+            Self::CoverBlank(value) => settings.cover_blank = *value,
+            Self::CoverSetting(value) => settings.cover_setting = *value,
+            Self::SpreadMode(value) => settings.spread_mode = value.clone(),
+            Self::Slideshow(value) => settings.slideshow_interval_secs = *value,
+            Self::Quality(value) => settings.quality_override = *value,
+            Self::Direction(value) => settings.reading_direction_override = *value,
+        }
+    }
+}
+
 pub struct SettingsStore {
     data: HashMap<PathBuf, FileSettings>,
     file_path: PathBuf,
-    dirty: bool,
+    file_revision: Option<(SystemTime, u64)>,
+    pending: Vec<(PathBuf, PendingField)>,
 }
 
 impl SettingsStore {
     pub fn load() -> Self {
         let file_path = settings_json_path();
+        let file_revision = settings_file_revision(&file_path);
         let data = load_book_state_books(&file_path);
         Self {
             data,
+            file_revision,
             file_path,
-            dirty: false,
+            pending: Vec::new(),
         }
+    }
+
+    pub fn reload_if_changed(&mut self) -> Option<bool> {
+        if !self.pending.is_empty() {
+            return None;
+        }
+        let revision = settings_file_revision(&self.file_path);
+        if revision == self.file_revision {
+            return None;
+        }
+        let data = load_book_state_books(&self.file_path);
+        let cover_settings_changed = !self.has_same_cover_settings(&data);
+        self.data = data;
+        self.file_revision = revision;
+        Some(cover_settings_changed)
     }
 
     pub fn get(&self, path: &Path) -> FileSettings {
         self.data.get(path).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn remove_path_from_memory(&mut self, path: &Path) -> bool {
+        self.data.remove(path).is_some()
+    }
+
+    pub(crate) fn rename_path_in_memory(&mut self, old_path: &Path, new_path: &Path) -> bool {
+        let Some(settings) = self.data.remove(old_path) else {
+            return false;
+        };
+        self.data.insert(new_path.to_path_buf(), settings);
+        true
+    }
+
+    fn has_same_cover_settings(&self, other: &HashMap<PathBuf, FileSettings>) -> bool {
+        self.data.iter().all(|(path, settings)| {
+            other
+                .get(path)
+                .map(|other| other.cover_setting)
+                .unwrap_or_default()
+                == settings.cover_setting
+        }) && other.iter().all(|(path, settings)| {
+            self.data
+                .get(path)
+                .map(|current| current.cover_setting)
+                .unwrap_or_default()
+                == settings.cover_setting
+        })
+    }
+
+    fn update_field(&mut self, path: PathBuf, update: PendingField) {
+        update.apply(self.data.entry(path.clone()).or_default());
+        self.pending.push((path, update));
+        self.flush();
+    }
     pub fn set_cover_blank(&mut self, path: PathBuf, value: bool) {
-        self.data.entry(path).or_default().cover_blank = value;
-        self.dirty = true;
-        self.flush();
+        self.update_field(path, PendingField::CoverBlank(value));
     }
-
     pub fn set_cover_setting(&mut self, path: PathBuf, value: CoverSetting) {
-        self.data.entry(path).or_default().cover_setting = value;
-        self.dirty = true;
-        self.flush();
+        self.update_field(path, PendingField::CoverSetting(value));
     }
-
     pub fn set_spread_mode(&mut self, path: PathBuf, value: SpreadMode) {
-        self.data.entry(path).or_default().spread_mode = value;
-        self.dirty = true;
-        self.flush();
+        self.update_field(path, PendingField::SpreadMode(value));
     }
-
     pub fn set_slideshow_interval_secs(&mut self, path: PathBuf, value: f32) {
-        self.data.entry(path).or_default().slideshow_interval_secs =
-            clamp_slideshow_interval_secs(value);
-        self.dirty = true;
-        self.flush();
+        self.update_field(
+            path,
+            PendingField::Slideshow(clamp_slideshow_interval_secs(value)),
+        );
     }
-
     pub fn set_quality_override(&mut self, path: PathBuf, value: Option<ViewerQuality>) {
-        self.data.entry(path).or_default().quality_override = value;
-        self.dirty = true;
-        self.flush();
+        self.update_field(path, PendingField::Quality(value));
     }
-
     pub fn set_reading_direction_override(
         &mut self,
         path: PathBuf,
         value: Option<ReadingDirection>,
     ) {
-        self.data
-            .entry(path)
-            .or_default()
-            .reading_direction_override = value;
-        self.dirty = true;
-        self.flush();
+        self.update_field(path, PendingField::Direction(value));
     }
 
     pub fn remove_path_from_disk(path: &Path) {
         let file_path = settings_json_path();
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&file_path) else {
+            tracing::warn!(path = %file_path.display(), "failed to lock book settings");
+            return;
+        };
         let mut data = load_book_state_books(&file_path);
         if data.remove(path).is_none() {
             return;
@@ -334,6 +397,10 @@ impl SettingsStore {
 
     pub fn rename_path_on_disk(old_path: &Path, new_path: &Path) {
         let file_path = settings_json_path();
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&file_path) else {
+            tracing::warn!(path = %file_path.display(), "failed to lock book settings");
+            return;
+        };
         let mut data = load_book_state_books(&file_path);
         let Some(settings) = data.remove(old_path) else {
             return;
@@ -350,6 +417,10 @@ impl SettingsStore {
         page_count: usize,
     ) {
         let file_path = settings_json_path();
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&file_path) else {
+            tracing::warn!(path = %file_path.display(), "failed to lock book settings");
+            return;
+        };
         let mut data = load_book_state_books(&file_path);
         let book_path = reading_session_book_path(path);
         let mut settings = data.get(&book_path).cloned().unwrap_or_default();
@@ -366,23 +437,22 @@ impl SettingsStore {
         write_book_state(&file_path, data);
     }
 
-    /// ダーティなら保存（update ループ末尾などで呼ぶ）
     pub fn flush(&mut self) {
-        if !self.dirty {
+        if self.pending.is_empty() {
             return;
         }
-        let envelope = BookStateEnvelope {
-            schema_version: BOOK_STATE_SCHEMA_VERSION,
-            books: self.data.clone(),
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&self.file_path) else {
+            tracing::warn!(path = %self.file_path.display(), "failed to lock book settings");
+            return;
         };
-        if let Ok(content) = serde_json::to_string_pretty(&envelope) {
-            if crate::infra::config_io::atomic_write(&self.file_path, content.as_bytes()).is_ok() {
-                self.dirty = false;
-            } else {
-                tracing::warn!(path = %self.file_path.display(), "failed to save book settings json");
-            }
-        } else {
-            tracing::warn!(path = %self.file_path.display(), "failed to serialize book settings json");
+        let mut data = load_book_state_books(&self.file_path);
+        for (path, field) in &self.pending {
+            field.apply(data.entry(path.clone()).or_default());
+        }
+        if write_book_state(&self.file_path, data.clone()) {
+            self.pending.clear();
+            self.data = data;
+            self.file_revision = settings_file_revision(&self.file_path);
         }
     }
 }
@@ -395,6 +465,11 @@ fn settings_json_path() -> PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir());
     base.join(crate::app_identity::app_data_dir())
         .join("book_state.json")
+}
+
+fn settings_file_revision(path: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 fn load_book_state_books(path: &Path) -> HashMap<PathBuf, FileSettings> {
@@ -514,14 +589,22 @@ fn sanitize_book_settings(
     data
 }
 
-fn write_book_state(path: &Path, data: HashMap<PathBuf, FileSettings>) {
+fn write_book_state(path: &Path, data: HashMap<PathBuf, FileSettings>) -> bool {
     let envelope = BookStateEnvelope {
         schema_version: BOOK_STATE_SCHEMA_VERSION,
         books: data,
     };
-    if let Ok(content) = serde_json::to_string_pretty(&envelope) {
-        if let Err(error) = crate::infra::config_io::atomic_write(path, content.as_bytes()) {
-            tracing::warn!(path = %path.display(), %error, "failed to save book settings json");
+    match serde_json::to_string_pretty(&envelope) {
+        Ok(content) => match crate::infra::config_io::atomic_write(path, content.as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "failed to save book settings json");
+                false
+            }
+        },
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to serialize book settings json");
+            false
         }
     }
 }

@@ -20,6 +20,7 @@ fn main() {
     let generated = out_dir.join("embedded_assets.rs");
 
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
+    println!("cargo:rerun-if-env-changed=CARGO_BUILD_BUILD_DIR");
     println!("cargo:rerun-if-changed=build.rs");
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
@@ -34,12 +35,8 @@ fn main() {
             .to_path_buf();
     let icon = workspace_root.join("assets").join("viewer_icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
-    let target_dir = match env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => workspace_root.join(path),
-        None => workspace_root.join("target"),
-    };
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+    let target_dir = target_directory(&workspace_root, &out_dir, &profile);
     let release_dir = target_dir.join(profile);
 
     let core = release_dir.join("cbz-viewer-core.exe");
@@ -69,6 +66,42 @@ fn main() {
         .expect("failed to embed Windows version resource");
 
     write_generated(&generated, &assets).expect("write embedded asset module");
+}
+
+fn target_directory(workspace_root: &Path, out_dir: &Path, profile: &str) -> PathBuf {
+    if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR") {
+        let target_dir = PathBuf::from(target_dir);
+        return if target_dir.is_absolute() {
+            target_dir
+        } else {
+            workspace_root.join(target_dir)
+        };
+    }
+
+    if env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+        panic!(
+            "CARGO_BUILD_BUILD_DIR separates intermediate files from final artifacts, but Cargo does not expose a --target-dir CLI override to build scripts; set CARGO_TARGET_DIR to the final artifact directory"
+        );
+    }
+
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(profile))
+        .unwrap_or_else(|| {
+            panic!(
+                "could not locate Cargo profile directory {profile:?} in OUT_DIR {}",
+                out_dir.display()
+            )
+        });
+    profile_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            panic!(
+                "could not locate Cargo target directory above profile directory {}",
+                profile_dir.display()
+            )
+        })
 }
 
 fn discover_ffmpeg_runtime_dlls(release_dir: &Path) -> Vec<PathBuf> {

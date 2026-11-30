@@ -1,12 +1,14 @@
 //! アプリ全体設定。
 //!
-//! 保存先: `%LOCALAPPDATA%\cbz-viewer\settings.json`
+//! 保存先: `%LOCALAPPDATA%\cbz-viewer\settings.json`。
 //! サムネイルは固定保存サイズと可変表示サイズを分け、サイズ変更時に再生成しない。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::domain::performance::{SPAD_RAM_RATIO_MAX_PERCENT, SPAD_RAM_RATIO_MIN_PERCENT};
+use crate::domain::performance::{
+    SPAD_RAM_RATIO_DEFAULT_PERCENT, SPAD_RAM_RATIO_MAX_PERCENT, SPAD_RAM_RATIO_MIN_PERCENT,
+};
 
 // ── 定数 ─────────────────────────────────────────────────────────────────────
 
@@ -76,6 +78,13 @@ pub enum ReadingDirection {
     #[default]
     RightToLeft,
     LeftToRight,
+}
+
+pub(crate) fn effective_reading_direction(
+    reading_direction_override: Option<ReadingDirection>,
+    global_reading_direction: ReadingDirection,
+) -> ReadingDirection {
+    reading_direction_override.unwrap_or(global_reading_direction)
 }
 
 /// ライブラリグリッドの HUD 表示モード。
@@ -256,11 +265,26 @@ pub const LIBRARY_HUD_FONT_LEVEL_MAX: u16 = 9;
 pub const LIBRARY_HUD_FONT_LEVEL_DEFAULT: u16 = 5;
 pub const FOLDER_BOOK_OPEN_AS_VIEWER_DEFAULT: bool = true;
 pub const OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT: bool = false;
+pub const DEFAULT_THEME_NAME: &str = "Default Light";
+
+pub const SUPPORTED_THEME_NAMES: &[&str] = &[
+    "Default Light",
+    "Default Dark",
+    "Catppuccin Mocha",
+    "Everforest Dark",
+    "Flexoki Light",
+    "Gruvbox Dark",
+    "Solarized Light",
+    "Tokyo Night",
+];
 
 // ── AppSettings ───────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Clone, Debug)]
 pub struct AppSettings {
+    /// GPUI Kit theme name. Kept as a string so the selected registry theme is persisted verbatim.
+    #[serde(default = "default_theme_name")]
+    pub theme_name: String,
     /// サムネイル表示幅（px）— 120〜660、20刻み
     #[serde(default = "default_thumb_display_w")]
     pub thumb_display_w: u16,
@@ -348,6 +372,9 @@ pub struct AppSettings {
     /// 最後に読んだ位置から再開する
     #[serde(default = "default_resume_from_last_reading_position")]
     pub resume_from_last_reading_position: bool,
+    /// Viewerの操作ヘルプを表示する
+    #[serde(default = "default_viewer_show_operation_help")]
+    pub viewer_show_operation_help: bool,
     /// 再構築後に新しい CBZ を別 Viewer で開く
     #[serde(default = "default_open_rebuilt_cbz_in_new_viewer")]
     pub open_rebuilt_cbz_in_new_viewer: bool,
@@ -366,6 +393,9 @@ pub struct AppSettings {
 #[allow(dead_code)]
 fn default_thumb_display_w() -> u16 {
     THUMB_DISPLAY_DEFAULT
+}
+fn default_theme_name() -> String {
+    DEFAULT_THEME_NAME.to_owned()
 }
 #[allow(dead_code)]
 fn default_ui_language() -> UiLanguage {
@@ -393,7 +423,7 @@ fn default_viewer_danger_zone_enabled() -> bool {
 }
 #[allow(dead_code)]
 fn default_viewer_spad_ram_ratio_percent() -> u8 {
-    SPAD_RAM_RATIO_MIN_PERCENT
+    SPAD_RAM_RATIO_DEFAULT_PERCENT
 }
 #[allow(dead_code)]
 fn default_viewer_open_mode() -> ViewerOpenMode {
@@ -431,6 +461,9 @@ fn default_folder_book_open_as_viewer() -> bool {
 fn default_resume_from_last_reading_position() -> bool {
     false
 }
+fn default_viewer_show_operation_help() -> bool {
+    true
+}
 #[allow(dead_code)]
 fn default_open_rebuilt_cbz_in_new_viewer() -> bool {
     OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT
@@ -445,6 +478,7 @@ fn default_web_searches() -> Vec<WebSearchEntry> {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme_name: default_theme_name(),
             thumb_display_w: THUMB_DISPLAY_DEFAULT,
             ui_language: UiLanguage::default(),
             viewer_quality: VIEWER_QUALITY_DEFAULT,
@@ -452,7 +486,7 @@ impl Default for AppSettings {
             viewer_rgba_cache_max_mb: VIEWER_RGBA_CACHE_MAX_MB_DEFAULT,
             viewer_background_worker_count: VIEWER_BACKGROUND_WORKER_COUNT_DEFAULT,
             viewer_danger_zone_enabled: false,
-            viewer_spad_ram_ratio_percent: SPAD_RAM_RATIO_MIN_PERCENT,
+            viewer_spad_ram_ratio_percent: SPAD_RAM_RATIO_DEFAULT_PERCENT,
             viewer_open_mode: VIEWER_OPEN_MODE_DEFAULT,
             reading_direction: READING_DIRECTION_DEFAULT,
             library_hud_mode: LIBRARY_HUD_MODE_DEFAULT,
@@ -462,6 +496,7 @@ impl Default for AppSettings {
             library_hud_font_level: LIBRARY_HUD_FONT_LEVEL_DEFAULT,
             folder_book_open_as_viewer: FOLDER_BOOK_OPEN_AS_VIEWER_DEFAULT,
             resume_from_last_reading_position: false,
+            viewer_show_operation_help: true,
             open_rebuilt_cbz_in_new_viewer: OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT,
             external_tools: default_external_tools(),
             web_search_browser: WebSearchBrowser::default(),
@@ -473,6 +508,9 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub(crate) fn normalize_persisted_values(&mut self) {
+        if !SUPPORTED_THEME_NAMES.contains(&self.theme_name.as_str()) {
+            self.theme_name = DEFAULT_THEME_NAME.to_owned();
+        }
         self.viewer_spad_ram_ratio_percent = self
             .viewer_spad_ram_ratio_percent
             .clamp(SPAD_RAM_RATIO_MIN_PERCENT, SPAD_RAM_RATIO_MAX_PERCENT);

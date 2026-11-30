@@ -139,10 +139,11 @@ fn mark_dirty(state: &WindowsWatcherState, path: &Path, generation: u64) {
     // this lock, an old-path completion could set dirty after a rebind cleared
     // it and spuriously trigger a scan for the new path.
     let target = state.target.lock().unwrap_or_else(|e| e.into_inner());
-    if target.generation == generation && target.path.as_deref() == Some(path) {
-        if !state.dirty.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            state.repaint.request_repaint();
-        }
+    if target.generation == generation
+        && target.path.as_deref() == Some(path)
+        && !state.dirty.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        state.repaint.request_repaint();
     }
 }
 

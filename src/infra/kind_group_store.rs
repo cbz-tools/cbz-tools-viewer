@@ -158,13 +158,13 @@ fn save_raw(config: &TomlConfig) -> Result<(), String> {
 
 fn parse_toml_config(content: &str) -> Result<TomlConfig, String> {
     let config: TomlConfig = toml::from_str(content).map_err(|e| format!("構文エラー: {e}"))?;
-    if let Some(version) = config.schema_version {
-        if version != 1 {
-            return Err(format!(
-                "unsupported kind_groups schema version: {}",
-                version
-            ));
-        }
+    if let Some(version) = config.schema_version
+        && version != 1
+    {
+        return Err(format!(
+            "unsupported kind_groups schema version: {}",
+            version
+        ));
     }
     Ok(config)
 }

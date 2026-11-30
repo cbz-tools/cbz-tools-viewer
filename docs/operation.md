@@ -23,56 +23,75 @@ Double-click a book to open the Viewer.
 
 ### Settings
 
-Press the Settings button at the top of the Library to open the following menu.
+Press the Settings (gear) button at the top of the Library to open the following menu.
 
 * `Preferences...` opens the Settings window.
 * `Language: EN ⇔ JP` switches between English and Japanese.
 * Separator
 * `About CBZ Viewer...` shows the application name and current version. `GitHub` and `Check for latest version` open GitHub in the default browser.
 
-The Settings window has five tabs: Library, Viewer, Performance, External Tools, and Web Search.
+Settings use **six categories in a left navigation pane**, with the controls on the right, rather than five tabs across the top. Scroll the right content pane to reach additional settings. Changing categories preserves the current edits, and closing Settings saves them as before. Settings that apply immediately and performance settings that take effect the next time Viewer starts retain their existing behavior.
 
-Language changes take effect immediately, and no restart is required.
+| Left navigation | Settings |
+| --- | --- |
+| Appearance | Theme, card size, HUD font size, HUD style, card selection style |
+| Library | Mouse-wheel speed, opening image folders as books |
+| Viewer | Default quality and reading direction, resume reading, operation help, opening a rebuilt archive |
+| Performance | Background workers, L1/L2 caches, PC resources, disk cache, Danger Zone, SPAD ratio |
+| External Tools | External program definitions and execution modes |
+| Web Search | Browser, open mode, search destinations |
+
+The menu has one level. Each category contains sections with their existing controls. Numeric settings expose their applicable input, slider, and reset-to-default controls on a single row. Value ranges and when settings take effect are unchanged.
+
+Language changes take effect immediately without restarting. Use the Library toolbar's Language menu when opening Settings from Library. When Settings is launched on its own, the existing language setting is shown under Appearance.
+
+### Appearance settings
+
+* **Theme:** Choose from the eight existing themes, including Default Light. The selected theme affects the Library, Viewer, and Settings appearance.
+* **Card size:** Set the Library thumbnail display width from 120 to 660 px in 20 px steps (200 px by default).
+* **HUD font size:** Adjust the size of the thumbnail HUD text.
+* **HUD style:** Choose the appearance of the thumbnail HUD.
+* **Card selection style:** Choose the appearance of selected card highlighting.
+
+For numeric settings such as card size and HUD font size, type a value or use the slider, then use `Default` to restore the initial value. Units appear next to the number. The saved settings and their schema are unchanged; moving these controls out of Library affects only their location in the UI.
 
 ### Library settings
 
-The Library tab is split into List, Card Display, and Image Folder.
+* **Wheel speed:** Set the scrolling speed of the Library grid with the numeric input, slider, or `Default` control. This does not change wheel navigation in the Viewer.
+* **Image folders:** Choose whether folders containing images directly can open as books.
 
-* List controls card size and wheel speed.
-* Card Display controls HUD text and the appearance of card HUD and selected-card highlighting.
-* Image Folder controls whether image folders open as books.
-
-Changes are applied immediately.
+Existing value ranges, steps, immediate application, and persistence are unchanged.
 
 ### Viewer settings
 
-* Display controls the global quality setting used by the Viewer.
-* Reading controls the default reading direction and whether the Viewer resumes from the last reading position.
-* Open rebuilt archive in a new Viewer is off by default.
-  When off, the current Viewer only moves to the next book.
-  When on, the rebuilt archive also opens in another Viewer window.
+* **Display:** Choose the global default Viewer quality.
+* **Reading direction:** Choose the default right-to-left or left-to-right page order.
+* **Startup:** Choose whether to resume from the last reading position.
+* **Show operation help** (setting key: `viewer_show_operation_help`): This checkbox is on by default. In a windowed Viewer, it shows operation keys and their actions at the lower left. It is hidden in fullscreen, while a delete dialog is open, and when there is no page to display. Closing Settings saves the change. An already-open Viewer reloads the saved value the next time it opens a book; a newly started Viewer uses it at startup.
+* **Page deletion:** Open a rebuilt archive in a new Viewer is off by default. When off, the current Viewer only moves to the next book. When on, the rebuilt archive also opens in another Viewer window.
 
 ### External Tools settings
 
-Open Settings > External Tools; all 3 tool slots are always shown and configured in place. Each slot has Name, Shortcut, Start mode (Background or Normal), Executable, and Arguments. Set Executable to the program to start. In Arguments, `{path}` is replaced with the full path of the target book, `{name_ext}` with the target filename plus extension, and `{name}` with the target filename without extension. Edit or blank the fields in a slot to configure it or leave it unused.
+Select External Tools on the left. All three tool slots remain visible and editable in place. Each slot includes Name, Shortcut, Start mode (Background or Normal), Executable, and Arguments. Set Executable to the program to start. In Arguments, `{path}` becomes the target book's full path, `{name_ext}` its filename with extension, and `{name}` its filename without extension. Edit or clear the fields to configure a slot or leave it unused.
 
-In the Library, right-click a book (or selected books) and choose External Tools > a configured tool. In the Viewer, use the External Tools toolbar or the configured shortcut. A tool must have a non-empty Name and Executable to appear in these launch surfaces. The app starts the configured executable with the target path; it does not provide or install the external tool.
+In Library, right-click a book (or selected books) and choose External Tools > a configured tool. In Viewer, use the External Tools toolbar or its configured shortcut. A tool must have a non-empty Name and Executable to appear in these launch surfaces. The app starts the configured executable with the target path; it does not provide or install the external tool.
 
 ### Web Search settings
 
-The Web Search tab selects one browser (Chrome, Edge, or Firefox), one open mode (Tab or New Window), and up to five search destinations. Each destination has Display and Link fields; both must be non-empty, and Link must contain `%s`, which is replaced with the URL-encoded selected token. Incomplete destinations are not shown in the token menu. If there are no valid destinations, the Filter and Copy items remain available; Clear Filter is shown only while the keyword filter is active.
+Select Web Search on the left to choose a browser (Chrome, Edge, or Firefox), an open mode (Tab or New Window), and up to five search destinations. Each destination has Display and Link fields. Both must be non-empty, and Link must contain `%s`, which is replaced with the URL-encoded selected token. Incomplete destinations are not shown in the token menu. If there are no valid destinations, Filter and Copy remain available; Clear Filter appears only while the keyword filter is active.
 
-The configured destinations are available from the shared filename-token menu in both Library and Viewer. Select a filename token, then open the token-containing `Web Search` submenu and choose the desired destination. The same menu is available in Library, Library-connected Viewer, Standalone Viewer, and Detached Viewer; Web Search does not require IPC. Token selection keeps the menu open so Filter, Copy, or Web Search can be chosen without reopening it. Choosing a destination builds a URL and starts the selected external browser with the selected Tab/New Window mode, then closes the menu. The app only starts that external browser process; it does not make HTTP requests or display search results itself. Only `http://` and `https://` links are executed. If the selected browser is unavailable, the app safely leaves the search unopened.
+The configured destinations are available from the shared filename-token menu in Library and Viewer. Select a filename token, then open its Web Search submenu and choose a destination. The menu is available in Library, Library-connected Viewer, Standalone Viewer, and Detached Viewer; no IPC is needed for Web Search. Token selection keeps the menu open so Filter, Copy, or Web Search can be used without reopening it. Choosing a destination builds a URL, starts the selected external browser in the configured Tab/New Window mode, then closes the menu. CBZ Viewer does not perform HTTP requests or display search results. Only `http://` and `https://` links are executed. If the browser is unavailable, the app safely leaves the search unopened.
 
-### Performance
+### Performance settings
 
-* L1 VRAM Cache: Stores GPU textures for upcoming and recently viewed pages.
-* L2 RAM Cache: Stores decoded RGBA images in system memory. Adjacent-book preloading uses 5% of this setting for each of the next and previous books by default.
-* Background Workers: Controls background decoding parallelism.
-* Disk Cache: Shows usage and provides `Clear thumbnail cache`. Deleted cache entries are regenerated when displayed.
-* Danger Zone: Allows manual cache-capacity and worker-count values beyond the normal hardware-based limits, including Adjacent Book Preload RAM (5–30% per adjacent book). The two-page preload guarantee is separate.
+* **L1 VRAM Cache:** Stores GPU textures for upcoming and recently viewed pages.
+* **L2 RAM Cache:** Stores decoded BGRA8 images in system memory. Adjacent-book preloading uses 5% of this setting for each of the next and previous books by default.
+* **Background Workers:** Controls background decoding parallelism.
+* **PC resources:** Displays reference information about CPU, GPU, and memory.
+* **Disk Cache:** Shows usage and provides `Clear thumbnail cache`. Deleted entries are regenerated when displayed. The existing confirmation, cancellation, and failure handling remain.
+* **Danger Zone:** Allows manual cache-capacity and worker-count values beyond the normal hardware-based limits, including Adjacent Book Preload RAM (0–30% per adjacent book; the default is 5%). The two-page preload guarantee is separate. Existing safeguards and enable conditions remain.
 
-Changes to cache capacities, worker count, and adjacent-book preload RAM take effect the next time the Viewer starts.
+Changes to cache capacities, worker count, and adjacent-book preload RAM take effect the next time Viewer starts.
 
 ---
 
@@ -111,7 +130,7 @@ Use the `Show / hide library` button at the top left to toggle the left pane. It
 
 The thumbnail display width can be changed from 120 to 660 px in 20 px steps. The default is 200 px.
 
-* Change it from the card-size setting under Library > List.
+* Change it under Settings > Appearance > Card size.
 * On the Library grid, Ctrl+Wheel Up / Down increases or decreases the size by 20 px per wheel notch.
 * Values changed with Ctrl+Wheel are saved to settings and restored on the next launch.
 * Normal wheel input continues to scroll the Library vertically.

@@ -1,0 +1,97 @@
+# Page Map
+
+本書はPage Mapのデータ契約、形式別の生成方式、保存・無効化、Viewerでの利用条件を定義する。サムネイルの生成・配送・並列制御は [thumbnail_page_map_design.md](thumbnail_page_map_design.md) に従う。
+
+## 概要
+
+Page Mapは、本の全ページについて画像形式と論理寸法を保持するメタデータである。Viewerはこの情報をAUTO見開き、進捗表示、Streaming計画および隣接本のレイアウト判定に利用する。
+
+Page Mapは読書の必須条件ではない。生成できない場合も、本が読み取り可能であれば通常の読書経路を利用する。画像本体、デコード済み画素、サムネイル、GPU Textureは保持しない。
+
+## 構成と責務
+
+| 構成 | 主な責務 |
+|---|---|
+| BookPageMap / PageDescriptor | SourceRevisionと読書順に並んだ全ページの画像形式・論理寸法を保持する。 |
+| BookReader | 対象ページの列挙、読書順、コンテナ内の画像取得を担当する。 |
+| Metadata Probe | 画像データから形式、寸法、Orientationを取得する。表示用画素は生成しない。 |
+| FAST / SLOW Builder | 形式別の取得方式で全ページのdescriptorを構成する。 |
+| PageMapCoordinator | Library側の生成・補完要求、重複抑止、世代検証、保存、完了通知を担当する。 |
+| PageMapDiskCache | BookIdとSourceRevisionに対応するPage Mapを永続化し、有効性を検証する。 |
+| Viewer Bootstrap | 本を開く時点でPage Mapの利用可否を確定する。 |
+
+ThumbnailとPage Mapは独立したartifactであり、生成結果・恒久失敗・保存条件をそれぞれ管理する。
+
+## データ契約と読書順
+
+`BookPageMap`は`SourceRevision`と`Vec<PageDescriptor>`を保持する。各descriptorは`PageFormat`、`width`、`height`で構成する。配列indexが物理ページ番号に対応し、表示順はBookReaderと一致する。見開きの組合せ、読み方向、表紙Blank、表示画質はPage Mapに保存しない。
+
+寸法は正の論理幅・高さとし、対応するOrientationによる90度・270度相当の回転では幅と高さを交換する。Animated WebPやGIFは個別フレームではなく全体Canvasの寸法を扱う。
+
+| コンテナ | ページ順 | 生成方式 |
+|---|---|---|
+| ZIP / CBZ | Readerの画像natural sort順 | FAST、必要に応じてSLOW |
+| RAR / CBR | 画像natural sort順（同順位はentry index順） | SLOW |
+| FolderBook | FolderImageReaderの画像順 | FAST、必要に応じてSLOW |
+| EPUB画像本 | container.xml → OPF manifest / spine → XHTML内の画像参照順 | FAST、必要に応じてSLOW |
+
+EPUB画像本はZIPコンテナのファイル名順を読書順として扱わない。`META-INF/encryption.xml`を含むEPUBは非対応とする。
+
+## FASTとSLOW
+
+FASTは、全ページのdescriptorを軽量metadata取得経路で確定する処理である。コンテナの全データを読まないことや、全ページの読み取りが一定時間以内に終わることを保証するものではない。SLOWは、画像entry全体の読み取り・展開と通常metadata取得を許容する補完経路である。いずれも読書用のデコード済み画素を保存しない。
+
+| 結果 | 契約 |
+|---|---|
+| Ready | 全ページのdescriptorが確定した状態。完全なPage Mapとして利用・保存できる。 |
+| RequiresComplete / SlowRequired | FASTで確定できない。部分結果は使用せず、SLOWを許可する呼び出し元で補完する。 |
+| Failed | 構造・読み取り・metadata取得等の失敗。部分結果は使用しない。 |
+
+FASTの対象はJPEG、PNG、WebPとする。AVIF、BMP、TIFF、GIF等は通常metadata取得を利用する。表示対応形式とFAST対応形式は区別する。
+
+## 形式別の生成契約
+
+ZIP / CBZは中央ディレクトリから対象entryを取得する。Storedでは必要範囲を直接参照し、Deflateでは必要なmetadataが確定するまで順次展開する。軽量読み取りには1 MiBの上限を設ける。JPEGのヘッダー上限超過またはInvalidHeaderでは、そのentryだけを全量取得して通常metadata解析へfallbackできる。全ページが確定すればReadyとなる。
+
+WebPはRIFFのVP8 / VP8L / VP8Xから寸法を取得する。VP8XはCanvas寸法を使い、EXIFフラグがある場合はEXIFチャンクを調べてOrientationを反映する。ZIPのWebP probeでInvalid、NeedMore、上限超過となった場合は本単位のSLOWへ委譲する。ZIP構造・ローカルヘッダー・Deflate読み取りの失敗をprobeのfallback理由で隠さない。
+
+FolderBookとEPUB画像本はReaderの読書順で画像データを取得し、JPEGにはTurboJPEGのヘッダー解析、PNG / WebPには軽量probeを使用する。全ページを確定できなければRequiresCompleteとなる。SLOWは画像の実体に基づき形式・寸法を判定する。
+
+RAR / CBRはSLOWで画像entryをcallbackにより全量受信し、軽量metadata取得を優先する。確定できない場合は通常metadata取得を使用する。基本は逐次処理とし、256 MiB以上・画像256枚以上かつnon-solid、非暗号化、非分割と確認できる場合に限り最大4 workerの並列処理を許可する。並列処理失敗時は逐次処理へfallbackする。内部worker数にかかわらずPage Mapの読書順は同一とする。
+
+## Libraryの生成・補完
+
+Libraryは通常のサムネイル処理と連携してPage Map cacheを参照し、必要なFAST生成またはSLOW要求を扱う。PageMapCoordinatorが完全な結果を保存し、SLOWはサムネイルのGlobal並列枠とは独立した1枠で処理する。RAR内部の並列処理はこの本単位のSLOW枠の内側に位置する。
+
+SLOWの予約はBookId、SourceRevision、要求generation、artifact generation、book artifact generationに基づいて重複を抑止する。保存・完了通知には現在の世代とsourceの有効性を要求し、削除・変更・cache clear等によって無効になった結果を採用しない。
+
+Page Mapの恒久失敗はArtifactKind::PageMapとして管理する。同じrevisionの恒久失敗を無期限に再試行せず、source revisionの変化やartifactの無効化を生成判定へ反映する。サムネイル失敗とは独立させ、Page Mapの失敗だけで読書を禁止しない。
+
+## Viewerの利用契約
+
+本を開くbootstrapでMappedまたはUnavailableを決める。利用可能な保存済みPage Mapを優先し、EPUBではReaderを開いてページ数の一致も確認する。生成抑止指定や同一revisionのPage Map恒久失敗は生成を抑止する。
+
+| コンテナ | cache miss時のbootstrap |
+|---|---|
+| ZIP / CBZ | FASTを試行。ReadyならMapped、それ以外はUnavailable。 |
+| RAR / CBR | Unavailable。同期SLOWを行わない。 |
+| FolderBook | FASTを試行。RequiresCompleteの場合のみ同期SLOWを許可する。 |
+| EPUB画像本 | 読書順を確定してFASTを試行。RequiresCompleteならUnavailable。 |
+
+FolderBookの同期SLOWは読書開始前のbootstrapに限定する。読書開始後はPage Mapの有無を変更せず、Libraryでの後続生成結果を読書中のレイアウトへ反映しない。Page Mapがない場合は通常の物理ページ処理を利用する。SPADは隣接本の保存済みPage Mapを読み取り専用で参照し、新規生成しない。
+
+## 保存と無効化
+
+Page MapはBookIdとSourceRevisionをキーとして`.pmap`に保存する。ファイル本のrevisionはサイズと更新時刻、FolderBookはサイズ0とディレクトリの更新時刻を使用する。Unknown revisionは永続化しない。
+
+バイナリ形式はschema REV 1とし、52 byteのヘッダーとページごとの16 byteレコードで構成する。読み取り時はmagic、schema、record size、page count、revision、flags、予約領域、全体長、形式ID、正の寸法を検証する。不一致・破損はcache missとして扱う。保存には一時ファイルを用いたatomic writeを使用する。
+
+source revisionの変化、削除、名前変更、cache clearに応じてartifactを無効化・削除・移動する。cache利用不能時も読書経路は維持する。SPADの読み取り専用lookupではcacheの修復や削除を行わない。
+
+## 設計上の制約
+
+- 部分Page Mapを公開せず、全descriptorの順序と論理寸法をBookReaderに一致させる。
+- FASTとSLOWの境界はmetadata取得の契約に基づき、軽量解析が不確かな場合に誤った寸法を採用しない。
+- Page Map生成をサムネイル復旧や画像cacheの責務と混同しない。
+- Viewerの読書開始後にPage Map利用可否を変更しない。FolderBookのbootstrap例外を他形式へ一般化しない。
+- Page Mapの失敗やcache利用不能を、本そのものの読み取り可否と混同しない。

@@ -3,13 +3,13 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StorageMedium {
+pub(crate) enum StorageMedium {
     Hdd,
     Ssd,
     Unknown,
 }
 
-pub(super) fn detect_storage_medium_cached(path: &Path) -> StorageMedium {
+pub(crate) fn detect_storage_medium_cached(path: &Path) -> StorageMedium {
     // デバイス問い合わせと WMI は高コストなので volume root ごとに結果を共有する。
     // lock が壊れた場合は worker を止めず Unknown として安全側へ倒す。
     static CACHE: OnceLock<Mutex<HashMap<String, StorageMedium>>> = OnceLock::new();
@@ -209,10 +209,11 @@ fn detect_storage_medium_by_wmi(root: &str) -> Option<StorageMedium> {
     for pd in &physical_disks {
         let pd_model = pd.model.as_deref().unwrap_or("");
         let pd_name = pd.friendly_name.as_deref().unwrap_or("");
-        if !model.is_empty() && model_match(model, pd_model, pd_name) {
-            if let Some(medium) = media_type_to_medium(pd.media_type) {
-                return Some(medium);
-            }
+        if !model.is_empty()
+            && model_match(model, pd_model, pd_name)
+            && let Some(medium) = media_type_to_medium(pd.media_type)
+        {
+            return Some(medium);
         }
     }
 

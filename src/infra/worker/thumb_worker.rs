@@ -10,14 +10,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use ff_decode::{SeekMode, VideoDecoder};
-use ff_format::PixelFormat;
 use parking_lot::RwLock;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
-use super::storage_medium::{StorageMedium, detect_storage_medium_cached};
+use super::storage_medium::StorageMedium;
 use crate::domain::archive::BookId;
 use crate::domain::archive_settings::CoverSetting;
+use crate::domain::bgra8::Bgra8Pixels;
 use crate::domain::page::ImageFormatHint;
 use crate::domain::page_map::{BookPageMap, SourceRevision};
 use crate::domain::thumbnail::Thumbnail;
@@ -43,6 +42,7 @@ use crate::infra::page_map::coordinator::{
     invalidate_book_artifact_generation,
 };
 use crate::infra::page_map::viewer_bootstrap::try_load_existing_viewer_page_map_for_spad;
+use crate::infra::video_frame::{VideoFrameError, VideoFrameSource};
 use crate::repaint::RepaintNotifier;
 use crate::util::archive_path::is_supported_image_path;
 
@@ -76,6 +76,7 @@ pub struct ThumbTask {
     /// 同一 path/id のファイル内容が変わった場合、古い memory/disk thumb cache を使わず再生成する。
     pub bypass_cache: bool,
     pub(crate) book_artifact_generation: u64,
+    pub(crate) thumbnail_generation: u64,
 }
 
 /// UI → Worker への動画サムネイル要求。normal task/cache とは別経路で扱う。
@@ -139,7 +140,8 @@ pub struct StaticPreviewTask {
 pub struct ReadyThumb {
     pub book_id: BookId,
     pub book_artifact_generation: u64,
-    pub pixels: Arc<[u8]>,
+    pub thumbnail_generation: u64,
+    pub pixels: Arc<Bgra8Pixels>,
     pub width: u16,
     pub height: u16,
     pub expected_size: u64,
@@ -163,7 +165,7 @@ pub struct VideoPreviewReady {
     pub expected_size: u64,
     pub expected_modified: Option<SystemTime>,
     pub scene_percent: u8,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Bgra8Pixels>,
     pub width: u16,
     pub height: u16,
 }
@@ -175,6 +177,8 @@ pub struct VideoPreviewFailed {
     pub expected_size: u64,
     pub expected_modified: Option<SystemTime>,
     pub scene_percent: u8,
+    /// True when this result ends the decoder session; later VideoScene commands cannot be served.
+    pub session_ended: bool,
 }
 
 pub struct AnimatedPreviewReady {
@@ -187,7 +191,7 @@ pub struct AnimatedPreviewReady {
     pub delay_ms: u32,
     pub scrub_bucket: Option<u16>,
     pub abandon_ack_bucket_mask: u64,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Bgra8Pixels>,
     pub width: u16,
     pub height: u16,
 }
@@ -221,7 +225,7 @@ pub struct StaticPreviewReady {
     pub expected_size: u64,
     pub expected_modified: Option<SystemTime>,
     pub page_index: u32,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Bgra8Pixels>,
     pub width: u16,
     pub height: u16,
 }
@@ -238,11 +242,19 @@ pub struct StaticPreviewFailed {
 /// Worker → UI へのメッセージ
 pub enum WorkerMsg {
     Ready(ReadyThumb),
+    ReadyWithGeneration {
+        ready: ReadyThumb,
+        task_generation: u64,
+        request_key: ThumbTaskKey,
+    },
     ThumbnailGenerated {
         book_id: BookId,
+        task_generation: u64,
         book_artifact_generation: u64,
+        thumbnail_generation: u64,
         expected_size: u64,
         expected_modified: Option<SystemTime>,
+        request_key: ThumbTaskKey,
     },
     VideoReady(VideoReady),
     VideoPreviewReady(VideoPreviewReady),
@@ -258,28 +270,40 @@ pub enum WorkerMsg {
     Failed(BookId),
     FailedWithRevision {
         book_id: BookId,
+        task_generation: u64,
         expected_size: u64,
         expected_modified: Option<SystemTime>,
         book_artifact_generation: u64,
+        thumbnail_generation: u64,
+        request_key: Option<ThumbTaskKey>,
     },
     /// サムネイル生成の恒久失敗。UI へ FailedPermanent として返す。
     /// rar / avif feature 無効時や、内容として確定的に失敗しているケースを含む。
     FailedPermanent(BookId),
     FailedPermanentWithRevision {
         book_id: BookId,
+        task_generation: u64,
         expected_size: u64,
         expected_modified: Option<SystemTime>,
         book_artifact_generation: u64,
+        thumbnail_generation: u64,
+        request_key: Option<ThumbTaskKey>,
     },
     /// 要求後に同じ path/id のファイル内容が変わった古いタスク。UI へ失敗状態としては反映しない。
     Stale(BookId),
     /// 表示用サムネイルの古いタスク。UI 側で該当する表示要求だけを再試行可能にする。
     DisplayStale {
         book_id: BookId,
+        path: Arc<Path>,
+        cover_setting: CoverSetting,
         expected_size: u64,
         expected_modified: Option<SystemTime>,
         target_width: u16,
         bypass_cache: bool,
+        task_generation: u64,
+        book_artifact_generation: u64,
+        thumbnail_generation: u64,
+        source_revision_matches: bool,
     },
     /// VideoFile の古いタスク。要求時点の source snapshot を UI 側で照合して
     /// 新しい video request の Loading 状態を誤って解除しないために使う。
@@ -292,6 +316,97 @@ pub enum WorkerMsg {
     PageMapStatus(PageMapStatus),
 }
 
+impl WorkerMsg {
+    pub(crate) fn counts_toward_thumb_result_budget(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready(_)
+                | Self::ReadyWithGeneration { .. }
+                | Self::ThumbnailGenerated { .. }
+                | Self::VideoReady(_)
+                | Self::VideoStale { .. }
+                | Self::Failed(_)
+                | Self::FailedWithRevision { .. }
+                | Self::FailedPermanent(_)
+                | Self::FailedPermanentWithRevision { .. }
+                | Self::Stale(_)
+                | Self::DisplayStale { .. }
+        )
+    }
+
+    pub(crate) fn display_request_key(&self) -> Option<ThumbTaskKey> {
+        match self {
+            Self::ReadyWithGeneration { request_key, .. }
+            | Self::ThumbnailGenerated { request_key, .. } => Some(request_key.clone()),
+            Self::FailedWithRevision {
+                request_key: Some(request_key),
+                ..
+            }
+            | Self::FailedPermanentWithRevision {
+                request_key: Some(request_key),
+                ..
+            } => Some(request_key.clone()),
+            Self::FailedWithRevision {
+                request_key: None, ..
+            }
+            | Self::FailedPermanentWithRevision {
+                request_key: None, ..
+            } => None,
+            Self::DisplayStale {
+                book_id,
+                path,
+                cover_setting,
+                target_width,
+                expected_size,
+                expected_modified,
+                bypass_cache,
+                task_generation,
+                book_artifact_generation,
+                thumbnail_generation,
+                ..
+            } => Some(ThumbTaskKey {
+                book_id: book_id.clone(),
+                path: Arc::clone(path),
+                cover_setting: *cover_setting,
+                target_width: *target_width,
+                expected_size: *expected_size,
+                expected_modified: *expected_modified,
+                bypass_cache: *bypass_cache,
+                task_generation: *task_generation,
+                book_artifact_generation: *book_artifact_generation,
+                thumbnail_generation: *thumbnail_generation,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ThumbResultSender {
+    inner: std::sync::mpsc::Sender<WorkerMsg>,
+    display_result_pending: Arc<Mutex<HashSet<ThumbTaskKey>>>,
+}
+
+impl ThumbResultSender {
+    fn send(&self, message: WorkerMsg) -> bool {
+        let request_key = message.display_request_key();
+        if let Some(key) = request_key.as_ref() {
+            self.display_result_pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key.clone());
+        }
+        let success = self.inner.send(message).is_ok();
+        if !success && let Some(key) = request_key {
+            self.display_result_pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&key);
+        }
+        success
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum BackgroundArtifactJob {
     Image {
@@ -299,6 +414,13 @@ pub(crate) enum BackgroundArtifactJob {
         page_map_only: bool,
     },
     Video(VideoThumbTask),
+}
+
+fn background_artifact_job_book_id(job: &BackgroundArtifactJob) -> &BookId {
+    match job {
+        BackgroundArtifactJob::Image { task, .. } => &task.book_id,
+        BackgroundArtifactJob::Video(task) => &task.book_id,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +435,23 @@ impl RequestOrigin {
     }
 }
 
+type ThumbnailGenerations = Arc<Mutex<HashMap<BookId, u64>>>;
+
+fn current_thumbnail_generation(generations: &ThumbnailGenerations, id: &BookId) -> u64 {
+    let locked = generations.lock();
+    locked
+        .ok()
+        .and_then(|values| values.get(id).copied())
+        .unwrap_or(0)
+}
+
+fn invalidate_thumbnail_generation(generations: &ThumbnailGenerations, id: &BookId) {
+    if let Ok(mut values) = generations.lock() {
+        let generation = values.entry(id.clone()).or_insert(0);
+        *generation = generation.saturating_add(1);
+    }
+}
+
 // ── ThumbWorker ───────────────────────────────────────────────────────────────
 
 pub struct ThumbWorker {
@@ -323,14 +462,18 @@ pub struct ThumbWorker {
     generation: Arc<AtomicU64>,
     artifact_generation: Arc<AtomicU64>,
     book_artifact_generations: BookArtifactGenerations,
+    thumbnail_generations: ThumbnailGenerations,
+    artifact_failure_cache: Option<Arc<ArtifactFailureDiskCache>>,
     artifact_gate: Arc<RwLock<()>>,
     mem_cache: Arc<ThumbMemCache>,
     in_flight: Arc<Mutex<HashSet<(ThumbTaskKey, u64)>>>,
+    display_result_pending: Arc<Mutex<HashSet<ThumbTaskKey>>>,
     lanes: Arc<ThumbnailLaneState>,
     display_mailbox: Arc<DisplayThumbMailbox>,
     preview_control: Arc<PreviewControl>,
     animated_result: Arc<Mutex<Option<WorkerMsg>>>,
     visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
+    prefetch_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
     background_scheduler_ready: Arc<std::sync::atomic::AtomicBool>,
     background_scheduler_tx: std::sync::mpsc::Sender<BackgroundSchedulerCommand>,
     background_scheduler_handle: Mutex<Option<thread::JoinHandle<()>>>,
@@ -340,10 +483,104 @@ enum BackgroundSchedulerCommand {
     Replace {
         jobs: Vec<BackgroundArtifactJob>,
         generation: u64,
+        plan_revision: u64,
+    },
+    Append {
+        jobs: Vec<BackgroundArtifactJob>,
+        plan_revision: u64,
+    },
+    Update {
+        id: BookId,
+        job: Option<BackgroundArtifactJob>,
+        plan_revision: u64,
     },
     SetVisible(HashSet<BookId>),
+    SetPrefetch(HashSet<BookId>),
     Clear,
     Shutdown,
+}
+
+#[derive(Default)]
+struct BackgroundSchedulerJobs {
+    queued: VecDeque<(BookId, u64)>,
+    jobs: HashMap<BookId, (u64, BackgroundArtifactJob)>,
+    scheduled_ids: HashSet<BookId>,
+    suppressed_ids: HashSet<BookId>,
+    next_ticket: u64,
+}
+
+impl BackgroundSchedulerJobs {
+    fn next_ticket(&mut self) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket
+    }
+
+    fn clear(&mut self) {
+        self.queued.clear();
+        self.jobs.clear();
+        self.scheduled_ids.clear();
+        self.suppressed_ids.clear();
+    }
+
+    fn clear_for_generation_change(&mut self) {
+        self.queued.clear();
+        self.jobs.clear();
+        self.scheduled_ids.clear();
+    }
+
+    fn replace(&mut self, replacements: Vec<BackgroundArtifactJob>) {
+        self.clear();
+        self.append(replacements);
+    }
+
+    fn append(&mut self, additions: Vec<BackgroundArtifactJob>) {
+        for job in additions {
+            let id = background_artifact_job_book_id(&job).clone();
+            if self.suppressed_ids.contains(&id) || !self.scheduled_ids.insert(id.clone()) {
+                continue;
+            }
+            let ticket = self.next_ticket();
+            self.jobs.insert(id.clone(), (ticket, job));
+            self.queued.push_back((id, ticket));
+        }
+    }
+
+    fn update(&mut self, id: BookId, job: Option<BackgroundArtifactJob>) {
+        let Some(job) = job else {
+            self.jobs.remove(&id);
+            self.scheduled_ids.remove(&id);
+            self.suppressed_ids.insert(id);
+            return;
+        };
+
+        self.suppressed_ids.remove(&id);
+        self.scheduled_ids.insert(id.clone());
+        let ticket = self.next_ticket();
+        self.jobs.insert(id.clone(), (ticket, job));
+        self.queued.push_back((id, ticket));
+    }
+
+    fn pop_next(&mut self) -> Option<BackgroundArtifactJob> {
+        while let Some((id, ticket)) = self.queued.pop_front() {
+            let Some((current_ticket, _)) = self.jobs.get(&id) else {
+                continue;
+            };
+            if *current_ticket != ticket {
+                continue;
+            }
+            return self.jobs.remove(&id).map(|(_, job)| job);
+        }
+        None
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+struct BackgroundSchedulerArtifactIds {
+    visible: Arc<Mutex<HashSet<BookId>>>,
+    prefetch: Arc<Mutex<HashSet<BookId>>>,
 }
 
 enum WorkerReq {
@@ -353,16 +590,28 @@ enum WorkerReq {
         id: BookId,
         source_path: Arc<Path>,
         source_revision: SourceRevision,
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
     },
     PruneVideoObsoleteArtifacts {
         id: BookId,
         source_path: Arc<Path>,
         source_revision: SourceRevision,
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
     },
     ClearPending,
-    ClearCaches,
-    RemoveArchiveCache(BookId),
-    RemoveVideoCache(BookId),
+    ClearCaches {
+        retired_artifact_generation: u64,
+    },
+    RemoveArchiveCache {
+        id: BookId,
+        retired_book_artifact_generation: Option<u64>,
+    },
+    RemoveVideoCache {
+        id: BookId,
+        retired_book_artifact_generation: Option<u64>,
+    },
     Shutdown,
 }
 
@@ -380,7 +629,10 @@ struct DisplayThumbMailbox {
 }
 
 struct DisplayThumbMailboxState {
-    pending: Vec<(ThumbTask, u64)>,
+    pending_visible: VecDeque<(ThumbTask, u64)>,
+    pending_prefetch: VecDeque<(ThumbTask, u64)>,
+    dispatching: HashSet<ThumbTaskKey>,
+    suppressed_dispatch: HashSet<ThumbTaskKey>,
     closed: bool,
 }
 
@@ -388,7 +640,10 @@ impl DisplayThumbMailbox {
     fn new(lanes: Arc<ThumbnailLaneState>) -> Self {
         Self {
             state: Mutex::new(DisplayThumbMailboxState {
-                pending: Vec::new(),
+                pending_visible: VecDeque::new(),
+                pending_prefetch: VecDeque::new(),
+                dispatching: HashSet::new(),
+                suppressed_dispatch: HashSet::new(),
                 closed: false,
             }),
             wake: Notify::new(),
@@ -396,24 +651,86 @@ impl DisplayThumbMailbox {
         }
     }
 
-    fn replace(&self, tasks: Vec<(ThumbTask, u64)>) {
+    fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.closed {
             return;
         }
-        for _ in 0..state.pending.len() {
-            self.lanes.retire_request_pending(ThumbnailLane::Image);
+        let pending_count = state.pending_visible.len() + state.pending_prefetch.len();
+        state.pending_visible.clear();
+        state.pending_prefetch.clear();
+        let dispatching = state.dispatching.iter().cloned().collect::<Vec<_>>();
+        state.suppressed_dispatch.extend(dispatching);
+        for _ in 0..pending_count {
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
         }
-        for _ in 0..tasks.len() {
-            self.lanes.mark_request_pending(ThumbnailLane::Image);
-        }
-        state.pending = tasks;
         drop(state);
         self.wake.notify_waiters();
     }
 
-    fn clear(&self) {
-        self.replace(Vec::new());
+    fn reconcile(
+        &self,
+        visible_tasks: Vec<(ThumbTask, u64)>,
+        prefetch_tasks: Vec<(ThumbTask, u64)>,
+        in_flight: &HashSet<ThumbTaskKey>,
+        result_pending: &HashSet<ThumbTaskKey>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return;
+        }
+        let mut next_visible = VecDeque::new();
+        let mut next_prefetch = VecDeque::new();
+        let mut next_keys = HashSet::new();
+        for (tasks, next) in [
+            (visible_tasks, &mut next_visible),
+            (prefetch_tasks, &mut next_prefetch),
+        ] {
+            for (task, generation) in tasks {
+                let key = ThumbTaskKey::from_task(&task, generation);
+                state.suppressed_dispatch.remove(&key);
+                if !next_keys.insert(key.clone())
+                    || in_flight.contains(&key)
+                    || result_pending.contains(&key)
+                    || state.dispatching.contains(&key)
+                {
+                    continue;
+                }
+                next.push_back((task, generation));
+            }
+        }
+
+        let queue_matches = |old: &VecDeque<_>, new: &VecDeque<_>| {
+            old.len() == new.len()
+                && old.iter().zip(new.iter()).all(
+                    |((old_task, old_generation), (new_task, new_generation))| {
+                        old_generation == new_generation
+                            && ThumbTaskKey::from_task(old_task, *old_generation)
+                                == ThumbTaskKey::from_task(new_task, *new_generation)
+                    },
+                )
+        };
+        let unchanged = queue_matches(&state.pending_visible, &next_visible)
+            && queue_matches(&state.pending_prefetch, &next_prefetch);
+        if unchanged {
+            return;
+        }
+
+        let old_count = state.pending_visible.len() + state.pending_prefetch.len();
+        let next_count = next_visible.len() + next_prefetch.len();
+        for _ in 0..old_count.saturating_sub(next_count) {
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
+        }
+        for _ in 0..next_count.saturating_sub(old_count) {
+            self.lanes
+                .mark_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
+        }
+        state.pending_visible = next_visible;
+        state.pending_prefetch = next_prefetch;
+        drop(state);
+        self.wake.notify_waiters();
     }
 
     fn remove_by_book_id(&self, id: &BookId) {
@@ -421,20 +738,28 @@ impl DisplayThumbMailbox {
         if state.closed {
             return;
         }
-        let removed = state
-            .pending
+        let pending_before = state.pending_visible.len() + state.pending_prefetch.len();
+        state
+            .pending_visible
+            .retain(|(task, _)| task.book_id != *id);
+        state
+            .pending_prefetch
+            .retain(|(task, _)| task.book_id != *id);
+        for key in state
+            .dispatching
             .iter()
-            .filter(|(task, _)| task.book_id == *id)
-            .count();
-        let retained = state
-            .pending
-            .drain(..)
-            .filter(|(task, _)| task.book_id != *id)
-            .collect::<Vec<_>>();
-        for _ in 0..removed {
-            self.lanes.retire_request_pending(ThumbnailLane::Image);
+            .filter(|key| key.book_id == *id)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            state.suppressed_dispatch.insert(key);
         }
-        state.pending = retained;
+        let pending_after = state.pending_visible.len() + state.pending_prefetch.len();
+        let removed = pending_before.saturating_sub(pending_after);
+        for _ in 0..removed {
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
+        }
         drop(state);
         self.wake.notify_waiters();
     }
@@ -444,10 +769,15 @@ impl DisplayThumbMailbox {
         if state.closed {
             return;
         }
-        for _ in 0..state.pending.len() {
-            self.lanes.retire_request_pending(ThumbnailLane::Image);
+        let pending_count = state.pending_visible.len() + state.pending_prefetch.len();
+        for _ in 0..pending_count {
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
         }
-        state.pending.clear();
+        state.pending_visible.clear();
+        state.pending_prefetch.clear();
+        let dispatching = state.dispatching.iter().cloned().collect::<Vec<_>>();
+        state.suppressed_dispatch.extend(dispatching);
         state.closed = true;
         drop(state);
         self.wake.notify_waiters();
@@ -455,10 +785,15 @@ impl DisplayThumbMailbox {
 
     fn take_next(&self) -> Option<(ThumbTask, u64)> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let task = state.pending.first().cloned();
-        if task.is_some() {
-            state.pending.remove(0);
-            self.lanes.retire_request_pending(ThumbnailLane::Image);
+        let task = state
+            .pending_visible
+            .pop_front()
+            .or_else(|| state.pending_prefetch.pop_front());
+        if let Some((task, generation)) = task.as_ref() {
+            let key = ThumbTaskKey::from_task(task, *generation);
+            state.dispatching.insert(key);
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
         }
         drop(state);
         if task.is_some() {
@@ -467,9 +802,47 @@ impl DisplayThumbMailbox {
         task
     }
 
+    fn finish_dispatch(&self, key: &ThumbTaskKey) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.dispatching.remove(key);
+        state.suppressed_dispatch.remove(key)
+    }
+
+    fn dispatch_is_suppressed(&self, key: &ThumbTaskKey) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .suppressed_dispatch
+            .contains(key)
+    }
+
+    fn acknowledge_result(&self, key: &ThumbTaskKey) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let pending_before = state.pending_visible.len() + state.pending_prefetch.len();
+        state
+            .pending_visible
+            .retain(|(task, generation)| ThumbTaskKey::from_task(task, *generation) != *key);
+        state
+            .pending_prefetch
+            .retain(|(task, generation)| ThumbTaskKey::from_task(task, *generation) != *key);
+        let pending_after = state.pending_visible.len() + state.pending_prefetch.len();
+        let removed = pending_before.saturating_sub(pending_after);
+        for _ in 0..removed {
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
+        }
+        if state.dispatching.contains(key) {
+            state.suppressed_dispatch.insert(key.clone());
+        }
+        drop(state);
+        if removed > 0 {
+            self.wake.notify_waiters();
+        }
+    }
+
     fn has_pending(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        !state.pending.is_empty()
+        !state.pending_visible.is_empty() || !state.pending_prefetch.is_empty()
     }
 
     fn is_closed(&self) -> bool {
@@ -479,13 +852,22 @@ impl DisplayThumbMailbox {
 }
 
 enum PreviewCommand {
-    StartVideo(VideoPreviewTask),
+    StartVideo {
+        task: VideoPreviewTask,
+        cancel_epoch: u64,
+    },
     StartAnimated(AnimatedPreviewTask),
     AnimatedScrub(AnimatedPreviewTask),
-    AnimatedScrubAbandon { session_id: u64, buckets: u64 },
+    AnimatedScrubAbandon {
+        session_id: u64,
+        buckets: u64,
+    },
     AnimatedAuto(AnimatedPreviewTask),
     StartStatic(StaticPreviewTask),
-    VideoScene { session_id: u64, scene_percent: u8 },
+    VideoScene {
+        session_id: u64,
+        scene_percent: u8,
+    },
     StaticPage(StaticPreviewTask),
     Stop,
     Shutdown,
@@ -494,6 +876,7 @@ enum PreviewCommand {
 struct PreviewControl {
     state: Mutex<PreviewControlState>,
     wake: Condvar,
+    cancel_epoch: AtomicU64,
 }
 
 struct PreviewControlState {
@@ -509,20 +892,37 @@ impl PreviewControl {
                 closed: false,
             }),
             wake: Condvar::new(),
+            cancel_epoch: AtomicU64::new(0),
         }
     }
 
-    fn submit(&self, command: PreviewCommand) {
+    fn submit(&self, mut command: PreviewCommand) -> bool {
+        let advances_cancel_epoch = matches!(
+            &command,
+            PreviewCommand::StartVideo { .. }
+                | PreviewCommand::StartAnimated(_)
+                | PreviewCommand::StartStatic(_)
+                | PreviewCommand::Stop
+                | PreviewCommand::Shutdown
+        );
+        let cancel_epoch =
+            advances_cancel_epoch.then(|| self.cancel_epoch.fetch_add(1, Ordering::AcqRel) + 1);
+        if let (Some(epoch), PreviewCommand::StartVideo { cancel_epoch, .. }) =
+            (cancel_epoch, &mut command)
+        {
+            *cancel_epoch = epoch;
+        }
         let Ok(mut state) = self.state.lock() else {
-            return;
+            return false;
         };
         if state.closed {
-            return;
+            return false;
         }
         // A preview command is replaceable state, not a queue. This keeps old scene
         // requests from accumulating while a blocking decode is finishing.
         state.pending = Some(command);
         self.wake.notify_one();
+        true
     }
 
     fn submit_if_idle(&self, command: PreviewCommand) -> bool {
@@ -554,6 +954,7 @@ impl PreviewControl {
     }
 
     fn shutdown(&self) {
+        self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -653,177 +1054,39 @@ fn background_artifact_is_visible(
         .unwrap_or(false)
 }
 
-fn background_scheduler_loop(
-    rx: std::sync::mpsc::Receiver<BackgroundSchedulerCommand>,
-    req_tx: tokio::sync::mpsc::UnboundedSender<WorkerReq>,
-    video_background_req_tx: tokio::sync::mpsc::UnboundedSender<VideoReq>,
-    generation: Arc<AtomicU64>,
-    lanes: Arc<ThumbnailLaneState>,
-    visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
-    background_scheduler_ready: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let mut jobs = VecDeque::new();
-    let mut job_generation = generation.load(Ordering::Relaxed);
-    let mut credit = 0.0;
-    let mut last_refill_at = Instant::now();
-
-    loop {
-        if !background_scheduler_ready.load(Ordering::Acquire) {
-            match rx.recv() {
-                Ok(BackgroundSchedulerCommand::Replace {
-                    jobs: replacement,
-                    generation: replacement_generation,
-                }) => {
-                    jobs = replacement.into();
-                    job_generation = replacement_generation;
-                    credit = 0.0;
-                    last_refill_at = Instant::now();
-                }
-                Ok(BackgroundSchedulerCommand::SetVisible(ids)) => {
-                    if let Ok(mut visible) = visible_artifact_ids.lock() {
-                        *visible = ids;
-                    }
-                    background_scheduler_ready.store(true, Ordering::Release);
-                }
-                Ok(BackgroundSchedulerCommand::Clear) => {
-                    jobs.clear();
-                    credit = 0.0;
-                    last_refill_at = Instant::now();
-                    job_generation = generation.load(Ordering::Relaxed);
-                }
-                Ok(BackgroundSchedulerCommand::Shutdown) | Err(_) => return,
-            }
-            continue;
-        }
-
-        if jobs.is_empty() {
-            match rx.recv() {
-                Ok(BackgroundSchedulerCommand::Replace {
-                    jobs: replacement,
-                    generation: replacement_generation,
-                }) => {
-                    jobs = replacement.into();
-                    job_generation = replacement_generation;
-                    credit = 0.0;
-                    last_refill_at = Instant::now();
-                }
-                Ok(BackgroundSchedulerCommand::SetVisible(ids)) => {
-                    if let Ok(mut visible) = visible_artifact_ids.lock() {
-                        *visible = ids;
-                    }
-                }
-                Ok(BackgroundSchedulerCommand::Clear) => {
-                    jobs.clear();
-                    credit = 0.0;
-                    last_refill_at = Instant::now();
-                    job_generation = generation.load(Ordering::Relaxed);
-                    background_scheduler_ready.store(false, Ordering::Release);
-                }
-                Ok(BackgroundSchedulerCommand::Shutdown) | Err(_) => return,
-            }
-            continue;
-        }
-
-        if generation.load(Ordering::Relaxed) != job_generation {
-            jobs.clear();
-            credit = 0.0;
-            last_refill_at = Instant::now();
-            job_generation = generation.load(Ordering::Relaxed);
-            continue;
-        }
-
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(last_refill_at).as_secs_f64();
-        credit = (credit + elapsed * (BACKGROUND_ARTIFACT_CHECKS_PER_MINUTE as f64 / 60.0))
-            .min(BACKGROUND_ARTIFACT_MAX_CREDIT);
-        last_refill_at = now;
-        let budget = credit.floor() as usize;
-        if budget == 0 {
-            let rate_per_second = BACKGROUND_ARTIFACT_CHECKS_PER_MINUTE as f64 / 60.0;
-            let until_credit = ((1.0 - credit).max(0.0) / rate_per_second).max(0.001);
-            match rx.recv_timeout(Duration::from_secs_f64(until_credit)) {
-                Ok(command) => match command {
-                    BackgroundSchedulerCommand::Replace {
-                        jobs: replacement,
-                        generation: replacement_generation,
-                    } => {
-                        jobs = replacement.into();
-                        job_generation = replacement_generation;
-                        credit = 0.0;
-                        last_refill_at = Instant::now();
-                    }
-                    BackgroundSchedulerCommand::SetVisible(ids) => {
-                        if let Ok(mut visible) = visible_artifact_ids.lock() {
-                            *visible = ids;
-                        }
-                    }
-                    BackgroundSchedulerCommand::Clear => {
-                        jobs.clear();
-                        credit = 0.0;
-                        last_refill_at = Instant::now();
-                        job_generation = generation.load(Ordering::Relaxed);
-                        background_scheduler_ready.store(false, Ordering::Release);
-                    }
-                    BackgroundSchedulerCommand::Shutdown => return,
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-            continue;
-        }
-
-        for _ in 0..budget {
-            let Some(job) = jobs.pop_front() else {
-                break;
-            };
-            credit -= 1.0;
-            let id = match &job {
-                BackgroundArtifactJob::Image { task, .. } => &task.book_id,
-                BackgroundArtifactJob::Video(task) => &task.book_id,
-            };
-            if background_artifact_is_visible(&visible_artifact_ids, id) {
-                continue;
-            }
-            match job {
-                BackgroundArtifactJob::Image {
-                    task,
-                    page_map_only,
-                } => {
-                    if page_map_only {
-                        let _ = req_tx.send(WorkerReq::PageMapOnly(task, job_generation));
-                    } else {
-                        lanes.mark_request_pending(ThumbnailLane::Image);
-                        if req_tx
-                            .send(WorkerReq::Task(
-                                task,
-                                job_generation,
-                                RequestOrigin::Background,
-                            ))
-                            .is_err()
-                        {
-                            lanes.retire_request_pending(ThumbnailLane::Image);
-                        }
-                    }
-                }
-                BackgroundArtifactJob::Video(task) => {
-                    lanes.mark_request_pending(ThumbnailLane::Video);
-                    if video_background_req_tx
-                        .send(VideoReq::Task(
-                            task,
-                            job_generation,
-                            RequestOrigin::Background,
-                        ))
-                        .is_err()
-                    {
-                        lanes.retire_request_pending(ThumbnailLane::Video);
-                    }
-                }
-            }
-        }
-    }
-}
-
 impl ThumbWorker {
+    fn stamp_background_artifact_job_generations(
+        &self,
+        mut job: BackgroundArtifactJob,
+    ) -> BackgroundArtifactJob {
+        match &mut job {
+            BackgroundArtifactJob::Image { task, .. } => {
+                task.book_artifact_generation = current_book_artifact_generation(
+                    &self.book_artifact_generations,
+                    &task.book_id,
+                );
+                task.thumbnail_generation =
+                    current_thumbnail_generation(&self.thumbnail_generations, &task.book_id);
+            }
+            BackgroundArtifactJob::Video(task) => {
+                task.book_artifact_generation = current_book_artifact_generation(
+                    &self.book_artifact_generations,
+                    &task.book_id,
+                );
+            }
+        }
+        job
+    }
+
+    fn stamp_background_artifact_jobs(
+        &self,
+        jobs: Vec<BackgroundArtifactJob>,
+    ) -> Vec<BackgroundArtifactJob> {
+        jobs.into_iter()
+            .map(|job| self.stamp_background_artifact_job_generations(job))
+            .collect()
+    }
+
     pub fn spawn(repaint: RepaintNotifier, artifact_gate: Arc<RwLock<()>>) -> Self {
         let base_goal = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -833,12 +1096,36 @@ impl ThumbWorker {
         let (video_req_tx, video_req_rx) = tokio::sync::mpsc::unbounded_channel::<VideoReq>();
         let (video_background_req_tx, video_background_req_rx) =
             tokio::sync::mpsc::unbounded_channel::<VideoReq>();
-        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<WorkerMsg>();
+        let (raw_resp_tx, resp_rx) = std::sync::mpsc::channel::<WorkerMsg>();
         let (background_scheduler_tx, background_scheduler_rx) =
             std::sync::mpsc::channel::<BackgroundSchedulerCommand>();
         let generation = Arc::new(AtomicU64::new(0));
         let artifact_generation = Arc::new(AtomicU64::new(0));
+        let display_result_pending = Arc::new(Mutex::new(HashSet::new()));
+        let resp_tx = ThumbResultSender {
+            inner: raw_resp_tx,
+            display_result_pending: Arc::clone(&display_result_pending),
+        };
         let book_artifact_generations = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let thumbnail_generations = Arc::new(Mutex::new(HashMap::new()));
+        let artifact_failure_cache = match ArtifactFailureDiskCache::open(
+            ArtifactFailureDiskCache::default_root(),
+        )
+        .or_else(|_| {
+            ArtifactFailureDiskCache::open(
+                std::env::temp_dir()
+                    .join(crate::app_identity::app_data_dir())
+                    .join("artifact_failures"),
+            )
+        }) {
+            Ok(cache) => Some(Arc::new(cache)),
+            Err(error) => {
+                tracing::warn!(
+                    "artifact failure cache open failed; continuing without failure suppression: {error}"
+                );
+                None
+            }
+        };
         let mem_cache = Arc::new(ThumbMemCache::new(THUMB_MEM_CACHE_MAX_BYTES));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         let lanes = Arc::new(ThumbnailLaneState::new(base_goal));
@@ -846,6 +1133,7 @@ impl ThumbWorker {
         let preview_control = Arc::new(PreviewControl::new());
         let animated_result = Arc::new(Mutex::new(None));
         let visible_artifact_ids = Arc::new(Mutex::new(HashSet::new()));
+        let prefetch_artifact_ids = Arc::new(Mutex::new(HashSet::new()));
         let background_scheduler_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let background_scheduler_handle = thread::Builder::new()
             .name("thumb-background-scheduler".into())
@@ -855,6 +1143,7 @@ impl ThumbWorker {
                 let generation = Arc::clone(&generation);
                 let lanes = Arc::clone(&lanes);
                 let visible_artifact_ids = Arc::clone(&visible_artifact_ids);
+                let prefetch_artifact_ids = Arc::clone(&prefetch_artifact_ids);
                 let background_scheduler_ready = Arc::clone(&background_scheduler_ready);
                 move || {
                     background_scheduler_loop(
@@ -863,7 +1152,10 @@ impl ThumbWorker {
                         video_background_req_tx,
                         generation,
                         lanes,
-                        visible_artifact_ids,
+                        BackgroundSchedulerArtifactIds {
+                            visible: visible_artifact_ids,
+                            prefetch: prefetch_artifact_ids,
+                        },
                         background_scheduler_ready,
                     )
                 }
@@ -879,6 +1171,8 @@ impl ThumbWorker {
                 let generation = Arc::clone(&generation);
                 let artifact_generation = Arc::clone(&artifact_generation);
                 let book_artifact_generations = Arc::clone(&book_artifact_generations);
+                let thumbnail_generations = Arc::clone(&thumbnail_generations);
+                let artifact_failure_cache = artifact_failure_cache.as_ref().map(Arc::clone);
                 let mem_cache = Arc::clone(&mem_cache);
                 let in_flight = Arc::clone(&in_flight);
                 let artifact_gate = Arc::clone(&artifact_gate);
@@ -897,6 +1191,8 @@ impl ThumbWorker {
                         generation,
                         artifact_generation,
                         book_artifact_generations,
+                        thumbnail_generations,
+                        artifact_failure_cache,
                         mem_cache,
                         in_flight,
                         artifact_gate,
@@ -934,14 +1230,18 @@ impl ThumbWorker {
             generation,
             artifact_generation,
             book_artifact_generations,
+            thumbnail_generations,
+            artifact_failure_cache,
             artifact_gate,
             mem_cache,
             in_flight,
+            display_result_pending,
             lanes,
             display_mailbox,
             preview_control,
             animated_result,
             visible_artifact_ids,
+            prefetch_artifact_ids,
             background_scheduler_ready,
             background_scheduler_tx,
             background_scheduler_handle: Mutex::new(background_scheduler_handle),
@@ -951,60 +1251,183 @@ impl ThumbWorker {
     pub fn request(&self, mut task: ThumbTask) {
         task.book_artifact_generation =
             current_book_artifact_generation(&self.book_artifact_generations, &task.book_id);
+        task.thumbnail_generation =
+            current_thumbnail_generation(&self.thumbnail_generations, &task.book_id);
         let generation = self.generation.load(Ordering::Relaxed);
-        self.lanes.mark_request_pending(ThumbnailLane::Image);
+        self.lanes
+            .mark_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
         if self
             .req_tx
             .send(WorkerReq::Task(task, generation, RequestOrigin::Visible))
             .is_err()
         {
-            self.lanes.retire_request_pending(ThumbnailLane::Image);
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Image, RequestOrigin::Visible);
         }
     }
 
-    pub fn replace_display_tasks(&self, tasks: Vec<ThumbTask>) {
-        let generation = self.generation.load(Ordering::Relaxed);
-        let tasks: Vec<ThumbTask> = tasks
-            .into_iter()
-            .map(|mut task| {
-                task.book_artifact_generation = current_book_artifact_generation(
-                    &self.book_artifact_generations,
-                    &task.book_id,
-                );
-                task
-            })
-            .collect();
-        self.display_mailbox
-            .replace(tasks.into_iter().map(|task| (task, generation)).collect());
+    pub fn display_request_key(&self, task: &ThumbTask) -> ThumbTaskKey {
+        let mut task = task.clone();
+        task.book_artifact_generation =
+            current_book_artifact_generation(&self.book_artifact_generations, &task.book_id);
+        task.thumbnail_generation =
+            current_thumbnail_generation(&self.thumbnail_generations, &task.book_id);
+        ThumbTaskKey::from_task(&task, self.generation.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn replace_background_artifact_jobs(&self, jobs: Vec<BackgroundArtifactJob>) {
+    pub fn is_display_request_owned(&self, key: &ThumbTaskKey) -> bool {
+        let pending_guard = self
+            .display_result_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let pending = pending_guard.contains(key);
+        drop(pending_guard);
+        if pending {
+            return true;
+        }
+        let in_flight_guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let in_flight = in_flight_guard
+            .iter()
+            .any(|(active_key, _)| active_key == key);
+        drop(in_flight_guard);
+        if in_flight {
+            return true;
+        }
+        let state = self
+            .display_mailbox
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.dispatching.contains(key)
+            || state
+                .pending_visible
+                .iter()
+                .chain(state.pending_prefetch.iter())
+                .any(|(task, generation)| ThumbTaskKey::from_task(task, *generation) == *key)
+    }
+
+    pub fn is_display_request_in_flight(&self, key: &ThumbTaskKey) -> bool {
+        let in_flight_guard = self.in_flight.lock().unwrap_or_else(|error| {
+            tracing::error!("thumb worker in-flight mutex poisoned; recovering state");
+            error.into_inner()
+        });
+        in_flight_guard
+            .iter()
+            .any(|(active_key, _)| active_key == key)
+    }
+
+    pub fn acknowledge_display_result(&self, key: &ThumbTaskKey) {
+        self.display_mailbox.acknowledge_result(key);
+        self.display_result_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(key);
+    }
+
+    pub fn reconcile_display_tasks(
+        &self,
+        visible_tasks: Vec<ThumbTask>,
+        prefetch_tasks: Vec<ThumbTask>,
+    ) -> Vec<ThumbTaskKey> {
         let generation = self.generation.load(Ordering::Relaxed);
-        let jobs = jobs
-            .into_iter()
-            .map(|mut job| {
-                match &mut job {
-                    BackgroundArtifactJob::Image { task, .. } => {
-                        task.book_artifact_generation = current_book_artifact_generation(
-                            &self.book_artifact_generations,
-                            &task.book_id,
-                        );
-                    }
-                    BackgroundArtifactJob::Video(task) => {
-                        task.book_artifact_generation = current_book_artifact_generation(
-                            &self.book_artifact_generations,
-                            &task.book_id,
-                        );
-                    }
-                }
-                job
-            })
-            .collect();
-        self.background_scheduler_ready
-            .store(false, Ordering::Release);
+        let prepare_tasks = |tasks: Vec<ThumbTask>| {
+            tasks
+                .into_iter()
+                .map(|mut task| {
+                    task.book_artifact_generation = current_book_artifact_generation(
+                        &self.book_artifact_generations,
+                        &task.book_id,
+                    );
+                    task.thumbnail_generation =
+                        current_thumbnail_generation(&self.thumbnail_generations, &task.book_id);
+                    task
+                })
+                .collect::<Vec<_>>()
+        };
+        let visible_tasks = prepare_tasks(visible_tasks);
+        let prefetch_tasks = prepare_tasks(prefetch_tasks);
+        let request_keys = visible_tasks
+            .iter()
+            .chain(prefetch_tasks.iter())
+            .map(|task| ThumbTaskKey::from_task(task, generation))
+            .collect::<Vec<_>>();
+        let in_flight_guard = self.in_flight.lock().unwrap_or_else(|error| {
+            tracing::error!("thumb worker in-flight mutex poisoned; recovering state");
+            error.into_inner()
+        });
+        let in_flight = in_flight_guard
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<HashSet<_>>();
+        drop(in_flight_guard);
+        let pending_guard = self
+            .display_result_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result_pending = pending_guard.clone();
+        drop(pending_guard);
+        self.display_mailbox.reconcile(
+            visible_tasks
+                .into_iter()
+                .map(|task| (task, generation))
+                .collect(),
+            prefetch_tasks
+                .into_iter()
+                .map(|task| (task, generation))
+                .collect(),
+            &in_flight,
+            &result_pending,
+        );
+        request_keys
+    }
+
+    pub(crate) fn replace_background_artifact_jobs(
+        &self,
+        jobs: Vec<BackgroundArtifactJob>,
+        plan_revision: u64,
+    ) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        let jobs = self.stamp_background_artifact_jobs(jobs);
         let _ = self
             .background_scheduler_tx
-            .send(BackgroundSchedulerCommand::Replace { jobs, generation });
+            .send(BackgroundSchedulerCommand::Replace {
+                jobs,
+                generation,
+                plan_revision,
+            });
+    }
+
+    pub(crate) fn append_background_artifact_jobs(
+        &self,
+        jobs: Vec<BackgroundArtifactJob>,
+        plan_revision: u64,
+    ) {
+        let jobs = self.stamp_background_artifact_jobs(jobs);
+        let _ = self
+            .background_scheduler_tx
+            .send(BackgroundSchedulerCommand::Append {
+                jobs,
+                plan_revision,
+            });
+    }
+
+    pub(crate) fn update_background_artifact_job(
+        &self,
+        id: BookId,
+        job: Option<BackgroundArtifactJob>,
+        plan_revision: u64,
+    ) {
+        let job = job.map(|job| self.stamp_background_artifact_job_generations(job));
+        let _ = self
+            .background_scheduler_tx
+            .send(BackgroundSchedulerCommand::Update {
+                id,
+                job,
+                plan_revision,
+            });
     }
 
     pub(crate) fn set_visible_artifact_ids(&self, ids: HashSet<BookId>) {
@@ -1018,6 +1441,15 @@ impl ThumbWorker {
             .send(BackgroundSchedulerCommand::SetVisible(ids));
     }
 
+    pub(crate) fn set_prefetch_artifact_ids(&self, ids: HashSet<BookId>) {
+        if let Ok(mut prefetch) = self.prefetch_artifact_ids.lock() {
+            *prefetch = ids.clone();
+        }
+        let _ = self
+            .background_scheduler_tx
+            .send(BackgroundSchedulerCommand::SetPrefetch(ids));
+    }
+
     pub(crate) fn is_artifact_visible(&self, id: &BookId) -> bool {
         background_artifact_is_visible(&self.visible_artifact_ids, id)
     }
@@ -1026,16 +1458,20 @@ impl ThumbWorker {
         current_book_artifact_generation(&self.book_artifact_generations, id) == expected
     }
 
+    pub(crate) fn is_thumbnail_current(&self, id: &BookId, expected: u64) -> bool {
+        current_thumbnail_generation(&self.thumbnail_generations, id) == expected
+    }
+
     /// Invalidate image thumbnail state without changing Page Map generations or coordinator state.
     pub fn invalidate_book_thumbnail(&self, id: BookId) {
         {
             let _gate = self.artifact_gate.write();
+            invalidate_thumbnail_generation(&self.thumbnail_generations, &id);
             self.mem_cache.remove_by_book_id(&id);
         }
         self.display_mailbox.remove_by_book_id(&id);
-        if let Ok(mut in_flight) = self.in_flight.lock() {
-            in_flight.retain(|(key, _)| key.book_id != id);
-        }
+        // A running decode still owns its flight until its guard drops. The
+        // incremented thumbnail generation gives a replacement request a new key.
     }
 
     pub fn request_video(&self, mut task: VideoThumbTask) {
@@ -1048,20 +1484,36 @@ impl ThumbWorker {
             width = task.target_width,
             "video thumb request"
         );
-        self.lanes.mark_request_pending(ThumbnailLane::Video);
+        self.lanes
+            .mark_request_pending(ThumbnailLane::Video, RequestOrigin::Visible);
         if self
             .video_req_tx
             .send(VideoReq::Task(task, generation, RequestOrigin::Visible))
             .is_err()
         {
-            self.lanes.retire_request_pending(ThumbnailLane::Video);
+            self.lanes
+                .retire_request_pending(ThumbnailLane::Video, RequestOrigin::Visible);
         }
     }
 
-    pub fn start_video_preview(&self, task: VideoPreviewTask) {
+    pub fn start_video_preview(&self, task: VideoPreviewTask) -> bool {
+        let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
+        if self.artifact_failure_cache.as_ref().is_some_and(|cache| {
+            cache.has_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail)
+        }) {
+            tracing::debug!(
+                id = %task.book_id.0.to_hex(),
+                "video preview suppressed by thumbnail failure cache"
+            );
+            clear_animated_preview_result(&self.animated_result);
+            self.preview_control.submit(PreviewCommand::Stop);
+            return false;
+        }
         clear_animated_preview_result(&self.animated_result);
-        self.preview_control
-            .submit(PreviewCommand::StartVideo(task));
+        self.preview_control.submit(PreviewCommand::StartVideo {
+            task,
+            cancel_epoch: 0,
+        })
     }
 
     pub fn start_animated_preview(&self, task: AnimatedPreviewTask) {
@@ -1133,8 +1585,8 @@ impl ThumbWorker {
         self.artifact_generation.load(Ordering::Relaxed)
     }
 
-    pub fn update_global_goal_for_library(&self, path: &Path) {
-        self.lanes.update_global_goal(path);
+    pub(crate) fn update_global_goal_for_library(&self, path: &Path, medium: StorageMedium) {
+        self.lanes.update_global_goal(path, medium);
     }
 
     pub fn clear_pending_tasks(&self) {
@@ -1146,6 +1598,9 @@ impl ThumbWorker {
         if let Ok(mut visible) = self.visible_artifact_ids.lock() {
             visible.clear();
         }
+        if let Ok(mut prefetch) = self.prefetch_artifact_ids.lock() {
+            prefetch.clear();
+        }
         let _ = self
             .background_scheduler_tx
             .send(BackgroundSchedulerCommand::Clear);
@@ -1154,7 +1609,7 @@ impl ThumbWorker {
 
     pub fn clear_cache_state(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        self.artifact_generation.fetch_add(1, Ordering::SeqCst);
+        let retired_artifact_generation = self.artifact_generation.fetch_add(1, Ordering::SeqCst);
         self.background_scheduler_ready
             .store(false, Ordering::Release);
         self.stop_preview();
@@ -1162,23 +1617,36 @@ impl ThumbWorker {
         if let Ok(mut visible) = self.visible_artifact_ids.lock() {
             visible.clear();
         }
+        if let Ok(mut prefetch) = self.prefetch_artifact_ids.lock() {
+            prefetch.clear();
+        }
         let _ = self
             .background_scheduler_tx
             .send(BackgroundSchedulerCommand::Clear);
-        let _ = self.req_tx.send(WorkerReq::ClearCaches);
+        let _ = self.req_tx.send(WorkerReq::ClearCaches {
+            retired_artifact_generation,
+        });
         let _ = self.video_req_tx.send(VideoReq::ClearCache);
     }
 
     pub fn remove_book_cache(&self, id: BookId) {
-        invalidate_book_artifact_generation(&self.book_artifact_generations, &id);
+        let retired_book_artifact_generation =
+            invalidate_book_artifact_generation(&self.book_artifact_generations, &id);
         self.display_mailbox.remove_by_book_id(&id);
-        let _ = self.req_tx.send(WorkerReq::RemoveArchiveCache(id));
+        let _ = self.req_tx.send(WorkerReq::RemoveArchiveCache {
+            id,
+            retired_book_artifact_generation,
+        });
     }
 
     pub fn remove_video_cache(&self, id: BookId) {
-        invalidate_book_artifact_generation(&self.book_artifact_generations, &id);
+        let retired_book_artifact_generation =
+            invalidate_book_artifact_generation(&self.book_artifact_generations, &id);
         self.stop_preview();
-        let _ = self.req_tx.send(WorkerReq::RemoveVideoCache(id.clone()));
+        let _ = self.req_tx.send(WorkerReq::RemoveVideoCache {
+            id: id.clone(),
+            retired_book_artifact_generation,
+        });
         let _ = self.video_req_tx.send(VideoReq::RemoveCache(id.clone()));
     }
 
@@ -1189,10 +1657,10 @@ impl ThumbWorker {
         let _ = self
             .background_scheduler_tx
             .send(BackgroundSchedulerCommand::Shutdown);
-        if let Ok(mut handle) = self.background_scheduler_handle.lock() {
-            if let Some(handle) = handle.take() {
-                let _ = handle.join();
-            }
+        if let Ok(mut handle) = self.background_scheduler_handle.lock()
+            && let Some(handle) = handle.take()
+        {
+            let _ = handle.join();
         }
         let _ = self.req_tx.send(WorkerReq::Shutdown);
         let _ = self.video_req_tx.send(VideoReq::Shutdown);
@@ -1208,8 +1676,8 @@ impl ThumbWorker {
                 None
             }
         };
-        if normal.is_some() {
-            return normal;
+        if let Some(message) = normal {
+            return Some(message);
         }
         match self.animated_result.lock() {
             Ok(mut result) => result.take(),
@@ -1234,11 +1702,13 @@ struct WorkerMainContext {
     video_req_rx: tokio::sync::mpsc::UnboundedReceiver<VideoReq>,
     video_background_req_rx: tokio::sync::mpsc::UnboundedReceiver<VideoReq>,
     req_tx: tokio::sync::mpsc::UnboundedSender<WorkerReq>,
-    resp_tx: std::sync::mpsc::Sender<WorkerMsg>,
+    resp_tx: ThumbResultSender,
     repaint: RepaintNotifier,
     generation: Arc<AtomicU64>,
     artifact_generation: Arc<AtomicU64>,
     book_artifact_generations: BookArtifactGenerations,
+    thumbnail_generations: ThumbnailGenerations,
+    artifact_failure_cache: Option<Arc<ArtifactFailureDiskCache>>,
     mem_cache: Arc<ThumbMemCache>,
     in_flight: Arc<Mutex<HashSet<(ThumbTaskKey, u64)>>>,
     artifact_gate: Arc<RwLock<()>>,
@@ -1248,1184 +1718,14 @@ struct WorkerMainContext {
     base_goal: usize,
 }
 
-fn worker_main(context: WorkerMainContext) {
-    let WorkerMainContext {
-        mut req_rx,
-        video_req_rx,
-        video_background_req_rx,
-        req_tx,
-        resp_tx,
-        repaint,
-        generation,
-        artifact_generation,
-        book_artifact_generations,
-        mem_cache,
-        in_flight,
-        artifact_gate,
-        lanes,
-        display_mailbox,
-        visible_artifact_ids,
-        base_goal,
-    } = context;
-
-    let disk_cache = match DiskCache::open(DiskCache::default_root())
-        .or_else(|_| DiskCache::open(std::env::temp_dir().join("cbz-thumbs")))
-    {
-        Ok(cache) => cache,
-        Err(e) => {
-            tracing::error!("disk cache open failed; thumb worker disabled: {e}");
-            return;
-        }
-    };
-
-    let disk_cache = Arc::new(disk_cache);
-    let page_map_cache = match PageMapDiskCache::open(PageMapDiskCache::default_root()).or_else(
-        |_| {
-            PageMapDiskCache::open(
-                std::env::temp_dir()
-                    .join(crate::app_identity::app_data_dir())
-                    .join("page_maps"),
-            )
-        },
-    ) {
-        Ok(cache) => Some(Arc::new(cache)),
-        Err(e) => {
-            tracing::warn!(
-                "page map cache open failed; continuing thumb worker in thumbnail-only mode: {e}"
-            );
-            None
-        }
-    };
-    let artifact_failure_cache = match ArtifactFailureDiskCache::open(
-        ArtifactFailureDiskCache::default_root(),
-    )
-    .or_else(|_| {
-        ArtifactFailureDiskCache::open(
-            std::env::temp_dir()
-                .join(crate::app_identity::app_data_dir())
-                .join("artifact_failures"),
-        )
-    }) {
-        Ok(cache) => Some(Arc::new(cache)),
-        Err(e) => {
-            tracing::warn!(
-                "artifact failure cache open failed; continuing without failure suppression: {e}"
-            );
-            None
-        }
-    };
-    let page_map_status_notifier = {
-        let resp_tx = resp_tx.clone();
-        let repaint = repaint.clone();
-        let visible_artifact_ids = Arc::clone(&visible_artifact_ids);
-        Arc::new(move |status: PageMapStatus| {
-            let visible = background_artifact_is_visible(&visible_artifact_ids, &status.book_id);
-            let _ = resp_tx.send(WorkerMsg::PageMapStatus(status));
-            if visible {
-                repaint.request_repaint();
-            }
-        })
-    };
-    let page_map_coordinator = Arc::new(PageMapCoordinator::new(
-        Arc::clone(&generation),
-        Arc::clone(&artifact_generation),
-        Arc::clone(&artifact_gate),
-        artifact_failure_cache.as_ref().map(Arc::clone),
-        Arc::clone(&book_artifact_generations),
-        Some(page_map_status_notifier),
-    ));
-    let shared = Arc::new(WorkerShared {
-        mem_cache,
-        disk_cache: Arc::clone(&disk_cache),
-        page_map_cache,
-        artifact_failure_cache,
-        page_map_coordinator,
-        artifact_generation: Arc::clone(&artifact_generation),
-        book_artifact_generations: Arc::clone(&book_artifact_generations),
-        artifact_gate: Arc::clone(&artifact_gate),
-        lanes,
-        next_flight_id: AtomicU64::new(0),
-        in_flight,
-        video_in_flight: Arc::new(Mutex::new(HashSet::new())),
-        pruned_revisions: Arc::new(Mutex::new(HashSet::new())),
-        req_tx,
-    });
-
-    let max_blocking = (base_goal * 4).max(32);
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(max_blocking)
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!("thumb worker runtime init failed: {e}");
-            return;
-        }
-    };
-
-    rt.block_on(async move {
-        // Image/Video が共有する Global thumbnail permit budget。
-        let thumbnail_sem = Arc::new(Semaphore::new(base_goal));
-        // 表示要求に追従する旧世代掃除は 1 本に絞り、並列 I/O を増やさない。
-        let prune_sem = Arc::new(Semaphore::new(1));
-
-        tracing::info!(
-            base_goal,
-            max_blocking,
-            normal_timeout_s = NORMAL_TIMEOUT.as_secs(),
-            "thumb-worker started"
-        );
-
-        // ── 通常キュー処理ループ ─────────────────────────────────────────────
-        // timeout では task を再起動せず、進行中の処理は背景継続に任せる。
-        let normal_loop = tokio::spawn({
-            let shared = Arc::clone(&shared);
-            let resp_tx = resp_tx.clone();
-            let repaint = repaint.clone();
-            let thumbnail_sem = Arc::clone(&thumbnail_sem);
-            let prune_sem = Arc::clone(&prune_sem);
-            let generation = Arc::clone(&generation);
-            let display_mailbox = Arc::clone(&display_mailbox);
-            let visible_artifact_ids = Arc::clone(&visible_artifact_ids);
-            async move {
-                while let Some(req) = req_rx.recv().await {
-                    match req {
-                        WorkerReq::ClearPending => {
-                            display_mailbox.clear();
-                            shared.lanes.reset_transient();
-                            shared.clear_in_flight();
-                            shared.page_map_coordinator.clear_all();
-                            continue;
-                        }
-                        WorkerReq::ClearCaches => {
-                            display_mailbox.clear();
-                            shared.lanes.reset_transient();
-                            shared.mem_cache.clear();
-                            shared.clear_in_flight();
-                            shared.clear_pruned_revisions();
-                            shared.page_map_coordinator.clear_all();
-                            continue;
-                        }
-                        WorkerReq::RemoveArchiveCache(id) => {
-                            shared.lanes.reset_transient();
-                            let removed = shared.mem_cache.remove_by_book_id(&id);
-                            shared.remove_in_flight_by_book_id(&id);
-                            shared.remove_pruned_revisions_by_book_id(&id);
-                            shared.page_map_coordinator.remove_by_book_id(&id);
-                            tracing::debug!(
-                                id = %id.0.to_hex(),
-                                removed,
-                                "thumb worker: remove archive cache"
-                            );
-                            continue;
-                        }
-                        WorkerReq::RemoveVideoCache(id) => {
-                            shared.lanes.reset_transient();
-                            let removed = shared.mem_cache.remove_by_book_id(&id);
-                            shared.remove_in_flight_by_book_id(&id);
-                            shared.remove_pruned_revisions_by_book_id(&id);
-                            tracing::debug!(
-                                id = %id.0.to_hex(),
-                                removed,
-                                "thumb worker: remove video cache"
-                            );
-                            continue;
-                        }
-                        WorkerReq::PruneObsoleteArtifacts {
-                            id,
-                            source_path,
-                            source_revision,
-                        } => {
-                            let shared = Arc::clone(&shared);
-                            let prune_sem = Arc::clone(&prune_sem);
-                            tokio::spawn(async move {
-                                let Ok(_permit) = prune_sem.acquire_owned().await else {
-                                    return;
-                                };
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    shared.prune_obsolete_artifacts(
-                                        &id,
-                                        source_path.as_ref(),
-                                        &source_revision,
-                                    );
-                                })
-                                .await;
-                            });
-                            continue;
-                        }
-                        WorkerReq::PruneVideoObsoleteArtifacts {
-                            id,
-                            source_path,
-                            source_revision,
-                        } => {
-                            let shared = Arc::clone(&shared);
-                            let prune_sem = Arc::clone(&prune_sem);
-                            tokio::spawn(async move {
-                                let Ok(_permit) = prune_sem.acquire_owned().await else {
-                                    return;
-                                };
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    shared.prune_video_obsolete_artifacts(
-                                        &id,
-                                        source_path.as_ref(),
-                                        &source_revision,
-                                    );
-                                })
-                                .await;
-                            });
-                            continue;
-                        }
-                        WorkerReq::Shutdown => {
-                            display_mailbox.close();
-                            shared.lanes.reset_transient();
-                            break;
-                        }
-                        WorkerReq::PageMapOnly(task, task_gen) => {
-                            if task_gen != generation.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let shared = Arc::clone(&shared);
-                            let generation = Arc::clone(&generation);
-                            tokio::spawn(async move {
-                                if let Some(deferred) = page_map_cache_miss_deferred_for_task(
-                                    &task,
-                                    &shared,
-                                    &generation,
-                                    task_gen,
-                                ) {
-                                    deferred.execute().await;
-                                }
-                            });
-                        }
-                        WorkerReq::Task(task, task_gen, origin) => {
-                            let _pending = PendingRequestGuard::new(
-                                Arc::clone(&shared.lanes),
-                                ThumbnailLane::Image,
-                            );
-                            if task_gen != generation.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let Some((permit, image_running)) = acquire_thumbnail_permit(
-                                Arc::clone(&thumbnail_sem),
-                                Arc::clone(&shared.lanes),
-                                ThumbnailLane::Image,
-                                Some(Arc::clone(&display_mailbox)),
-                                false,
-                            )
-                            .await
-                            else {
-                                tracing::error!("thumbnail semaphore closed");
-                                break;
-                            };
-                            let Some(flight) = shared.begin_task(&task) else {
-                                drop(permit);
-                                drop(image_running);
-                                tracing::debug!(
-                                    id = %task.book_id.0.to_hex(),
-                                    width = task.target_width,
-                                    "duplicate thumb task skipped"
-                                );
-                                continue;
-                            };
-                            let tx = resp_tx.clone();
-                            let repaint = repaint.clone();
-                            let generation = Arc::clone(&generation);
-                            let visible_artifact_ids_for_task = Arc::clone(&visible_artifact_ids);
-                            tokio::spawn({
-                                let shared = Arc::clone(&shared);
-                                async move {
-                                    run_thumb_task(
-                                        task,
-                                        ThumbTaskRuntime {
-                                            shared,
-                                            tx,
-                                            repaint,
-                                            generation,
-                                            origin,
-                                            visible_artifact_ids: visible_artifact_ids_for_task,
-                                        },
-                                        permit,
-                                        Some(NORMAL_TIMEOUT),
-                                        "normal",
-                                        task_gen,
-                                        flight,
-                                    )
-                                    .await;
-                                    drop(image_running);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        });
-
-        let video_loop = tokio::spawn({
-            let shared = Arc::clone(&shared);
-            let tx = resp_tx.clone();
-            let repaint = repaint.clone();
-            let generation = Arc::clone(&generation);
-            let thumbnail_sem = Arc::clone(&thumbnail_sem);
-            let visible_artifact_ids = Arc::clone(&visible_artifact_ids);
-            async move {
-                video_worker_loop(
-                    video_req_rx,
-                    video_background_req_rx,
-                    VideoWorkerContext {
-                        shared,
-                        tx,
-                        repaint,
-                        generation,
-                        thumbnail_sem,
-                        visible_artifact_ids: Arc::clone(&visible_artifact_ids),
-                    },
-                )
-                .await;
-            }
-        });
-
-        let display_loop = tokio::spawn({
-            let shared = Arc::clone(&shared);
-            let tx = resp_tx.clone();
-            let repaint = repaint.clone();
-            let generation = Arc::clone(&generation);
-            let thumbnail_sem = Arc::clone(&thumbnail_sem);
-            let display_mailbox = Arc::clone(&display_mailbox);
-            let visible_artifact_ids = Arc::clone(&visible_artifact_ids);
-            async move {
-                display_worker_loop(
-                    display_mailbox,
-                    shared,
-                    tx,
-                    repaint,
-                    generation,
-                    thumbnail_sem,
-                    visible_artifact_ids,
-                )
-                .await;
-            }
-        });
-
-        let _ = tokio::join!(normal_loop, video_loop, display_loop);
-    });
-}
-
-async fn display_worker_loop(
-    display_mailbox: Arc<DisplayThumbMailbox>,
-    shared: Arc<WorkerShared>,
-    resp_tx: std::sync::mpsc::Sender<WorkerMsg>,
-    repaint: RepaintNotifier,
-    generation: Arc<AtomicU64>,
-    thumbnail_sem: Arc<Semaphore>,
-    visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
-) {
-    loop {
-        let notified = display_mailbox.wake.notified();
-        if !display_mailbox.has_pending() {
-            if display_mailbox.is_closed() {
-                return;
-            }
-            notified.await;
-            continue;
-        }
-
-        let Some((permit, image_running)) = acquire_thumbnail_permit(
-            Arc::clone(&thumbnail_sem),
-            Arc::clone(&shared.lanes),
-            ThumbnailLane::Image,
-            Some(Arc::clone(&display_mailbox)),
-            true,
-        )
-        .await
-        else {
-            if display_mailbox.is_closed() {
-                return;
-            }
-            continue;
-        };
-
-        let Some((task, task_gen)) = display_mailbox.take_next() else {
-            drop(permit);
-            drop(image_running);
-            continue;
-        };
-        if display_mailbox.is_closed() || task_gen != generation.load(Ordering::Relaxed) {
-            drop(permit);
-            drop(image_running);
-            continue;
-        }
-        let Some(flight) = shared.begin_task(&task) else {
-            drop(permit);
-            drop(image_running);
-            tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                width = task.target_width,
-                "display thumb duplicate task skipped"
-            );
-            continue;
-        };
-        let tx = resp_tx.clone();
-        let repaint = repaint.clone();
-        let generation = Arc::clone(&generation);
-        let visible_artifact_ids_for_task = Arc::clone(&visible_artifact_ids);
-        tokio::spawn({
-            let shared = Arc::clone(&shared);
-            async move {
-                run_thumb_task(
-                    task,
-                    ThumbTaskRuntime {
-                        shared,
-                        tx,
-                        repaint,
-                        generation,
-                        origin: RequestOrigin::Visible,
-                        visible_artifact_ids: visible_artifact_ids_for_task,
-                    },
-                    permit,
-                    Some(NORMAL_TIMEOUT),
-                    "display",
-                    task_gen,
-                    flight,
-                )
-                .await;
-                drop(image_running);
-            }
-        });
-    }
-}
-
-// ── タスク実行（normal / slow 共通）──────────────────────────────────────────
-
-/// permit を保持したまま decode/resize を進め、結果は UI へ先に送る。
-/// normal は timeout で離脱しても背景継続し、slow は完了または実エラーまで待つ。
-async fn run_thumb_task(
-    task: ThumbTask,
-    runtime: ThumbTaskRuntime,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    timeout: Option<Duration>,
-    label: &'static str,
-    task_gen: u64,
-    flight: TaskFlightGuard,
-) {
-    let file_size_mb = std::fs::metadata(&task.path)
-        .map(|m| m.len() / 1_048_576)
-        .unwrap_or(0);
-    let path_disp = task.path.display().to_string();
-
-    let task_for_blocking = task.clone();
-    let generation_for_blocking = Arc::clone(&runtime.generation);
-    let shared_for_blocking = Arc::clone(&runtime.shared);
-    let handle = tokio::task::spawn_blocking(move || {
-        process_thumb(
-            task_for_blocking,
-            &shared_for_blocking,
-            &generation_for_blocking,
-            task_gen,
-            runtime.origin,
-        )
-    });
-
-    let (done_tx, done_rx) = oneshot::channel::<()>();
-    let tx_for_watch = runtime.tx.clone();
-    let repaint_for_watch = runtime.repaint.clone();
-    let generation_for_watch = Arc::clone(&runtime.generation);
-    let path_disp_for_watch = path_disp.clone();
-    tokio::spawn(async move {
-        let join_result = handle.await;
-        match join_result {
-            Ok((msg, deferred)) => {
-                handle_thumb_result(
-                    task,
-                    msg,
-                    deferred,
-                    ThumbTaskResultContext {
-                        shared: Arc::clone(&runtime.shared),
-                        task_gen,
-                        tx: tx_for_watch,
-                        repaint: repaint_for_watch,
-                        generation: generation_for_watch,
-                        origin: runtime.origin,
-                        display: label == "display",
-                        visible_artifact_ids: Arc::clone(&runtime.visible_artifact_ids),
-                    },
-                )
-                .await;
-            }
-            Err(join_err) => {
-                tracing::error!(path = %path_disp_for_watch, "spawn_blocking panic: {join_err}");
-                if task_gen == runtime.generation.load(Ordering::Relaxed)
-                    && runtime
-                        .shared
-                        .is_book_artifact_current(&task.book_id, task.book_artifact_generation)
-                    && thumb_task_file_snapshot_matches(&task)
-                {
-                    let currently_visible = background_artifact_is_visible(
-                        &runtime.visible_artifact_ids,
-                        &task.book_id,
-                    );
-                    let should_notify = runtime.origin.is_visible() || currently_visible;
-                    let should_repaint = label == "display" || currently_visible;
-                    if should_notify {
-                        let _ = runtime.tx.send(WorkerMsg::FailedWithRevision {
-                            book_id: task.book_id.clone(),
-                            expected_size: task.expected_size,
-                            expected_modified: task.expected_modified,
-                            book_artifact_generation: task.book_artifact_generation,
-                        });
-                    }
-                    if should_repaint {
-                        runtime.repaint.request_repaint();
-                    }
-                }
-            }
-        }
-        drop(flight);
-        let _ = done_tx.send(());
-    });
-
-    if let Some(timeout) = timeout {
-        match tokio::time::timeout(timeout, done_rx).await {
-            Ok(_) => {}
-            Err(_) => {
-                tracing::warn!(
-                    path = %path_disp,
-                    size_mb = file_size_mb,
-                    "normal-slot timeout; processing continues in background"
-                );
-            }
-        }
-    } else {
-        let _ = done_rx.await;
-    }
-    drop(permit);
-}
-
-async fn handle_thumb_result(
-    task: ThumbTask,
-    msg: WorkerMsg,
-    deferred: Option<DeferredCache>,
-    runtime: ThumbTaskResultContext,
-) {
-    if runtime.task_gen != runtime.generation.load(Ordering::Relaxed) {
-        return;
-    }
-    if !runtime
-        .shared
-        .is_book_artifact_current(&task.book_id, task.book_artifact_generation)
-    {
-        return;
-    }
-    let currently_visible =
-        background_artifact_is_visible(&runtime.visible_artifact_ids, &task.book_id);
-    let should_notify = runtime.origin.is_visible() || currently_visible;
-    match msg {
-        WorkerMsg::Ready(ready) => {
-            clear_thumbnail_failure(&runtime.shared, &task);
-            if currently_visible && !runtime.origin.is_visible() {
-                let _gate = runtime.shared.artifact_gate.read();
-                if runtime
-                    .shared
-                    .is_book_artifact_current(&task.book_id, task.book_artifact_generation)
-                {
-                    runtime.shared.mem_cache.put(
-                        task.book_id.clone(),
-                        task.target_width,
-                        Thumbnail {
-                            width: ready.width,
-                            height: ready.height,
-                            pixels: Arc::clone(&ready.pixels),
-                        },
-                    );
-                }
-            }
-            if should_notify {
-                let _ = runtime.tx.send(WorkerMsg::Ready(ready));
-            } else if ready.generated {
-                let _ = runtime.tx.send(WorkerMsg::ThumbnailGenerated {
-                    book_id: ready.book_id,
-                    book_artifact_generation: ready.book_artifact_generation,
-                    expected_size: ready.expected_size,
-                    expected_modified: ready.expected_modified,
-                });
-            }
-            if runtime.display || currently_visible {
-                runtime.repaint.request_repaint();
-            }
-            // UI を先に返し、WebP 保存は後段で実行する。
-            if let Some(dc) = deferred {
-                tokio::spawn(async move {
-                    dc.execute().await;
-                });
-            }
-        }
-        WorkerMsg::ThumbnailGenerated { .. } => unreachable!(),
-        WorkerMsg::Stale(_) => {
-            if runtime.display || (runtime.origin == RequestOrigin::Background && currently_visible)
-            {
-                let _ = runtime.tx.send(WorkerMsg::DisplayStale {
-                    book_id: task.book_id.clone(),
-                    expected_size: task.expected_size,
-                    expected_modified: task.expected_modified,
-                    target_width: task.target_width,
-                    bypass_cache: task.bypass_cache,
-                });
-                if runtime.display || currently_visible {
-                    runtime.repaint.request_repaint();
-                }
-            }
-            // 通常・背景の古い結果は UI に流さない。差分 scan 側の再要求に任せる。
-        }
-        WorkerMsg::VideoReady(_) => unreachable!(),
-        WorkerMsg::DisplayStale { .. } => unreachable!(),
-        WorkerMsg::VideoPreviewReady(_)
-        | WorkerMsg::VideoPreviewFailed(_)
-        | WorkerMsg::VideoPreviewStale(_)
-        | WorkerMsg::AnimatedPreviewReady(_)
-        | WorkerMsg::AnimatedPreviewFailed(_)
-        | WorkerMsg::AnimatedPreviewStale(_)
-        | WorkerMsg::AnimatedPreviewUnavailable(_)
-        | WorkerMsg::StaticPreviewReady(_)
-        | WorkerMsg::StaticPreviewFailed(_)
-        | WorkerMsg::StaticPreviewStale(_) => unreachable!(),
-        WorkerMsg::VideoStale { .. } => unreachable!(),
-        WorkerMsg::PageMapStatus(_) => {
-            // Page Map 状態は後段の coordinator から直接 UI へ通知される。
-        }
-        WorkerMsg::Failed(id) => {
-            debug_assert_eq!(id, task.book_id);
-            if thumb_task_file_snapshot_matches(&task) {
-                tracing::warn!(path = %task.path.display(), "thumb task failed");
-                if should_notify {
-                    let _ = runtime.tx.send(WorkerMsg::FailedWithRevision {
-                        book_id: task.book_id.clone(),
-                        expected_size: task.expected_size,
-                        expected_modified: task.expected_modified,
-                        book_artifact_generation: task.book_artifact_generation,
-                    });
-                }
-                if runtime.display || currently_visible {
-                    runtime.repaint.request_repaint();
-                }
-            }
-        }
-        WorkerMsg::FailedPermanent(id) => {
-            debug_assert_eq!(id, task.book_id);
-            if thumb_task_file_snapshot_matches(&task) {
-                tracing::info!(path = %task.path.display(), "thumb task permanent failed");
-                mark_thumbnail_failure(&runtime.shared, &task);
-                if should_notify {
-                    let _ = runtime.tx.send(WorkerMsg::FailedPermanentWithRevision {
-                        book_id: task.book_id.clone(),
-                        expected_size: task.expected_size,
-                        expected_modified: task.expected_modified,
-                        book_artifact_generation: task.book_artifact_generation,
-                    });
-                }
-                if runtime.display || currently_visible {
-                    runtime.repaint.request_repaint();
-                }
-            }
-        }
-        WorkerMsg::FailedWithRevision { .. } | WorkerMsg::FailedPermanentWithRevision { .. } => {
-            unreachable!()
-        }
-    }
-}
-
-struct ThumbTaskRuntime {
-    shared: Arc<WorkerShared>,
-    tx: std::sync::mpsc::Sender<WorkerMsg>,
-    repaint: RepaintNotifier,
-    generation: Arc<AtomicU64>,
-    origin: RequestOrigin,
-    visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
-}
-
-struct ThumbTaskResultContext {
-    shared: Arc<WorkerShared>,
-    task_gen: u64,
-    tx: std::sync::mpsc::Sender<WorkerMsg>,
-    repaint: RepaintNotifier,
-    generation: Arc<AtomicU64>,
-    origin: RequestOrigin,
-    display: bool,
-    visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
-}
-
-fn mark_thumbnail_failure(shared: &WorkerShared, task: &ThumbTask) {
-    let _gate = shared.artifact_gate.read();
-    if !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
-        || !thumb_task_file_snapshot_matches(task)
-    {
-        return;
-    }
-    let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-    if let Some(cache) = shared.artifact_failure_cache.as_ref() {
-        match cache.mark_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail) {
-            Ok(true) => {
-                tracing::debug!(
-                    id = %task.book_id.0.to_hex(),
-                    source_revision = ?revision,
-                    "thumbnail terminal failure cached"
-                );
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(
-                    id = %task.book_id.0.to_hex(),
-                    source_revision = ?revision,
-                    error = %error,
-                    "thumbnail failure cache save failed"
-                );
-            }
-        }
-    }
-}
-
-fn clear_thumbnail_failure(shared: &WorkerShared, task: &ThumbTask) {
-    let _gate = shared.artifact_gate.read();
-    if !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation) {
-        return;
-    }
-    let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-    if let Some(cache) = shared.artifact_failure_cache.as_ref() {
-        match cache.clear_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail) {
-            Ok(true) => {
-                tracing::debug!(
-                    id = %task.book_id.0.to_hex(),
-                    source_revision = ?revision,
-                    "thumbnail failure cache cleared after success"
-                );
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(
-                    id = %task.book_id.0.to_hex(),
-                    source_revision = ?revision,
-                    error = %error,
-                    "thumbnail failure cache clear failed"
-                );
-            }
-        }
-    }
-}
-
-fn mark_thumbnail_failure_for_video(shared: &WorkerShared, task: &VideoThumbTask) {
-    let _gate = shared.artifact_gate.read();
-    if !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
-        || !thumb_task_file_snapshot_matches_video(task)
-    {
-        return;
-    }
-    let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-    if let Some(cache) = shared.artifact_failure_cache.as_ref() {
-        match cache.mark_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail) {
-            Ok(true) => tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                source_revision = ?revision,
-                "video thumbnail failure cached"
-            ),
-            Ok(false) => {}
-            Err(error) => tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                source_revision = ?revision,
-                error = %error,
-                "video thumbnail failure cache save failed"
-            ),
-        }
-    }
-}
-
-fn clear_thumbnail_failure_for_video(shared: &WorkerShared, task: &VideoThumbTask) {
-    let _gate = shared.artifact_gate.read();
-    if !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation) {
-        return;
-    }
-    let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-    if let Some(cache) = shared.artifact_failure_cache.as_ref() {
-        match cache.clear_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail) {
-            Ok(true) => tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                source_revision = ?revision,
-                "video thumbnail failure cache cleared after success"
-            ),
-            Ok(false) => {}
-            Err(error) => tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                source_revision = ?revision,
-                error = %error,
-                "video thumbnail failure cache clear failed"
-            ),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileSnapshot {
-    size: u64,
-    modified: Option<SystemTime>,
-}
-
-impl FileSnapshot {
-    fn read(path: &Path) -> std::io::Result<Self> {
-        let meta = std::fs::metadata(path)?;
-        Ok(Self {
-            size: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
-struct VideoPreviewSession {
-    session_id: u64,
-    book_id: BookId,
-    path: Arc<Path>,
-    target_width: u16,
-    expected_size: u64,
-    expected_modified: Option<SystemTime>,
-    duration: Duration,
-    decoder: VideoDecoder,
-}
-
-#[derive(Clone)]
-struct AnimatedPreviewSnapshot {
-    pixels: Arc<[u8]>,
-    frame_index: u64,
-    delay_ms: u32,
-    width: u16,
-    height: u16,
-}
-
-struct AnimatedPreviewSession {
-    task: AnimatedPreviewTask,
-    raw: bytes::Bytes,
-    source: img::AnimationFrameSource,
-    scrub_source: Option<img::AnimationFrameSource>,
-    scrub_timeline_source: Option<img::AnimationFrameSource>,
-    scrub_timeline_builder: Option<AnimatedPreviewTimelineBuilder>,
-    scrub_timeline: Option<AnimatedPreviewTimeline>,
-    scrub_next_frame_index: u64,
-    scrub_snapshots: [Option<AnimatedPreviewSnapshot>; ANIMATED_PREVIEW_SCRUB_BUCKET_SLOTS],
-    last_successful_scrub_bucket: Option<u16>,
-    next_due: Option<Instant>,
-    next_frame_index: u64,
-}
-
-/// Time-scrub metadata retains only frame start times and total duration; it is
-/// collected from the animation source without retaining frame pixels.
-#[derive(Debug, PartialEq, Eq)]
-struct AnimatedPreviewTimeline {
-    frame_starts_ms: Vec<u64>,
-    total_duration_ms: u64,
-}
-
-struct AnimatedPreviewTimelineBuilder {
-    frame_starts_ms: Vec<u64>,
-    total_duration_ms: u64,
-}
-
-enum ScrubTimelineProgress {
-    Ready,
-    Continue,
-    Command(PreviewCommand),
-}
-
-impl AnimatedPreviewTimeline {
-    fn frame_index_for_bucket(&self, bucket: u16, bucket_count: u16) -> Option<u64> {
-        if self.frame_starts_ms.is_empty() || bucket_count == 0 || bucket >= bucket_count {
-            return None;
-        }
-        let target_ms = if bucket_count == 1 {
-            0
-        } else {
-            self.total_duration_ms
-                .saturating_sub(1)
-                .saturating_mul(bucket as u64)
-                / u64::from(bucket_count - 1)
-        };
-        let index = self
-            .frame_starts_ms
-            .partition_point(|start_ms| *start_ms <= target_ms)
-            .saturating_sub(1);
-        Some(index as u64)
-    }
-}
-
-struct StaticPreviewSession {
-    task: StaticPreviewTask,
-    reader: Box<dyn BookReader>,
-}
-
-fn preview_worker(
-    control: Arc<PreviewControl>,
-    tx: std::sync::mpsc::Sender<WorkerMsg>,
-    animated_result: Arc<Mutex<Option<WorkerMsg>>>,
-    repaint: RepaintNotifier,
-) {
-    let mut video_session: Option<VideoPreviewSession> = None;
-    let mut animated_session: Option<AnimatedPreviewSession> = None;
-    let mut static_session: Option<StaticPreviewSession> = None;
-    let mut deferred_command: Option<PreviewCommand> = None;
-    loop {
-        let command = if let Some(deferred) = deferred_command.take() {
-            // A command arriving after a frame boundary is newer than the
-            // deferred command; keep the replaceable latest-command-wins
-            // semantics even while a scrub decode is being resumed.
-            control.take_pending().unwrap_or(deferred)
-        } else {
-            let wait = animated_session
-                .as_ref()
-                .and_then(|session| session.next_due)
-                .map(|deadline| control.wait_until(deadline));
-            match wait {
-                Some(PreviewWait::Deadline) => {
-                    if let Some(session) = animated_session.as_mut() {
-                        decode_animated_preview_frame(session, &animated_result, &repaint)
-                    }
-                    continue;
-                }
-                Some(PreviewWait::Command(command)) => command,
-                None => control.take(),
-            }
-        };
-
-        match command {
-            PreviewCommand::StartVideo(task) => {
-                clear_animated_preview_result(&animated_result);
-                animated_session = None;
-                static_session = None;
-                video_session = None;
-                if !preview_task_file_snapshot_matches(&task) {
-                    send_video_preview_stale(&task, &tx, &repaint);
-                    continue;
-                }
-                let decoder = match VideoDecoder::open(task.path.as_ref())
-                    .output_format(PixelFormat::Rgba)
-                    .build()
-                {
-                    Ok(decoder) => decoder,
-                    Err(error) => {
-                        tracing::debug!(
-                            id = %task.book_id.0.to_hex(),
-                            path = %task.path.display(),
-                            error = %error,
-                            "video preview open failed"
-                        );
-                        send_video_preview_failed(&task, &tx, &repaint);
-                        continue;
-                    }
-                };
-                let Some(duration) = decoder
-                    .duration_opt()
-                    .filter(|duration| !duration.is_zero())
-                else {
-                    send_video_preview_failed(&task, &tx, &repaint);
-                    continue;
-                };
-                video_session = Some(VideoPreviewSession {
-                    session_id: task.session_id,
-                    book_id: task.book_id.clone(),
-                    path: Arc::clone(&task.path),
-                    target_width: task.target_width,
-                    expected_size: task.expected_size,
-                    expected_modified: task.expected_modified,
-                    duration,
-                    decoder,
-                });
-                if let Some(current) = video_session.as_mut() {
-                    decode_video_preview_scene(current, task.scene_percent, &tx, &repaint);
-                }
-            }
-            PreviewCommand::StartAnimated(task) => {
-                clear_animated_preview_result(&animated_result);
-                video_session = None;
-                static_session = None;
-                animated_session = None;
-                if let Some(mut current) =
-                    open_animated_preview_session(task, &animated_result, &repaint)
-                {
-                    if current.task.scrub_bucket.is_some() {
-                        decode_animated_preview_scrub(
-                            &mut current,
-                            &animated_result,
-                            &repaint,
-                            &control,
-                            &mut deferred_command,
-                        );
-                    } else {
-                        decode_animated_preview_frame(&mut current, &animated_result, &repaint);
-                    }
-                    animated_session = Some(current);
-                }
-            }
-            PreviewCommand::AnimatedScrub(task) => {
-                if animated_session
-                    .as_ref()
-                    .is_some_and(|current| animated_preview_session_matches(current, &task))
-                {
-                    let current = animated_session.as_mut().expect("animated session exists");
-                    current.last_successful_scrub_bucket = clear_abandoned_scrub_guard(
-                        current.task.scrub_bucket,
-                        current.last_successful_scrub_bucket,
-                        task.abandon_bucket_mask,
-                    );
-                    if should_skip_animated_scrub_command(
-                        current.task.scrub_bucket,
-                        current.last_successful_scrub_bucket,
-                        task.scrub_bucket,
-                    ) {
-                        current.next_due = None;
-                        continue;
-                    }
-                    current.task = task;
-                    current.next_due = None;
-                    decode_animated_preview_scrub(
-                        current,
-                        &animated_result,
-                        &repaint,
-                        &control,
-                        &mut deferred_command,
-                    );
-                } else {
-                    video_session = None;
-                    static_session = None;
-                    animated_session = None;
-                    if let Some(mut current) =
-                        open_animated_preview_session(task, &animated_result, &repaint)
-                    {
-                        current.next_due = None;
-                        decode_animated_preview_scrub(
-                            &mut current,
-                            &animated_result,
-                            &repaint,
-                            &control,
-                            &mut deferred_command,
-                        );
-                        animated_session = Some(current);
-                    }
-                }
-            }
-            PreviewCommand::AnimatedScrubAbandon {
-                session_id,
-                buckets,
-            } => {
-                let Some(current) = animated_session.as_mut() else {
-                    continue;
-                };
-                if current.task.session_id != session_id {
-                    continue;
-                }
-                let task = current.task.clone();
-                let frame_index = current.next_frame_index;
-                current.last_successful_scrub_bucket = clear_abandoned_scrub_guard(
-                    current.task.scrub_bucket,
-                    current.last_successful_scrub_bucket,
-                    buckets,
-                );
-                send_animated_preview_abandoned(
-                    &task,
-                    buckets,
-                    frame_index,
-                    &animated_result,
-                    &repaint,
-                );
-            }
-            PreviewCommand::AnimatedAuto(task) => {
-                if animated_session
-                    .as_ref()
-                    .is_some_and(|current| animated_preview_session_matches(current, &task))
-                {
-                    let current = animated_session.as_mut().expect("animated session exists");
-                    current.task.scrub_bucket = None;
-                    current.task.abandon_bucket_mask = 0;
-                    current.last_successful_scrub_bucket = None;
-                    current.next_due = Some(Instant::now());
-                } else {
-                    video_session = None;
-                    static_session = None;
-                    animated_session = None;
-                    if let Some(mut current) =
-                        open_animated_preview_session(task, &animated_result, &repaint)
-                    {
-                        decode_animated_preview_frame(&mut current, &animated_result, &repaint);
-                        animated_session = Some(current);
-                    }
-                }
-            }
-            PreviewCommand::StartStatic(task) => {
-                clear_animated_preview_result(&animated_result);
-                video_session = None;
-                animated_session = None;
-                static_session = match open_static_preview_session(&task) {
-                    Ok(session) => Some(session),
-                    Err(stale) => {
-                        send_static_preview_result(&task, stale, &animated_result, &repaint);
-                        None
-                    }
-                };
-                if let Some(current) = static_session.as_mut() {
-                    decode_static_preview_page(current, &task, &animated_result, &repaint);
-                }
-            }
-            PreviewCommand::VideoScene {
-                session_id,
-                scene_percent,
-            } => {
-                let Some(current) = video_session.as_mut() else {
-                    continue;
-                };
-                if current.session_id != session_id {
-                    continue;
-                }
-                let task = VideoPreviewTask {
-                    session_id: current.session_id,
-                    book_id: current.book_id.clone(),
-                    path: Arc::clone(&current.path),
-                    target_width: current.target_width,
-                    expected_size: current.expected_size,
-                    expected_modified: current.expected_modified,
-                    scene_percent,
-                };
-                if !preview_task_file_snapshot_matches(&task) {
-                    send_video_preview_stale(&task, &tx, &repaint);
-                    video_session = None;
-                    continue;
-                }
-                decode_video_preview_scene(current, scene_percent, &tx, &repaint);
-            }
-            PreviewCommand::StaticPage(task) => {
-                if !static_session
-                    .as_ref()
-                    .is_some_and(|session| static_preview_session_matches(session, &task))
-                {
-                    video_session = None;
-                    animated_session = None;
-                    static_session = match open_static_preview_session(&task) {
-                        Ok(session) => Some(session),
-                        Err(stale) => {
-                            send_static_preview_result(&task, stale, &animated_result, &repaint);
-                            None
-                        }
-                    };
-                }
-                if let Some(current) = static_session.as_mut() {
-                    decode_static_preview_page(current, &task, &animated_result, &repaint);
-                }
-            }
-            PreviewCommand::Stop => {
-                clear_animated_preview_result(&animated_result);
-                video_session = None;
-                animated_session = None;
-                static_session = None;
-            }
-            PreviewCommand::Shutdown => {
-                clear_animated_preview_result(&animated_result);
-                break;
-            }
-        }
-    }
-}
+#[path = "thumb_worker/worker_main.rs"]
+mod worker_main;
+use worker_main::{
+    clear_thumbnail_failure_for_video, mark_thumbnail_failure_for_video, worker_main,
+};
+#[path = "thumb_worker/preview_sessions.rs"]
+mod preview_sessions;
+use preview_sessions::*;
 
 fn open_animated_preview_session(
     task: AnimatedPreviewTask,
@@ -2868,12 +2168,10 @@ fn decode_animated_preview_frame(
         return;
     }
 
-    if !session.source.has_more_frames() {
-        if session.source.restart().is_err() {
-            send_animated_preview_failed(task, frame_index, animated_result, repaint);
-            session.next_due = None;
-            return;
-        }
+    if !session.source.has_more_frames() && session.source.restart().is_err() {
+        send_animated_preview_failed(task, frame_index, animated_result, repaint);
+        session.next_due = None;
+        return;
     }
 
     let frame = match session.source.next_frame() {
@@ -3055,9 +2353,10 @@ fn send_static_preview_result(
 fn decode_video_preview_scene(
     session: &mut VideoPreviewSession,
     scene_percent: u8,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    control: &PreviewControl,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
-) {
+) -> bool {
     let task = VideoPreviewTask {
         session_id: session.session_id,
         book_id: session.book_id.clone(),
@@ -3067,12 +2366,18 @@ fn decode_video_preview_scene(
         expected_modified: session.expected_modified,
         scene_percent,
     };
-    let result = process_video_preview_scene(&mut session.decoder, session.duration, &task);
+    let cancel_epoch = session.cancel_epoch;
+    let cancelled = || control.cancel_epoch.load(Ordering::Acquire) != cancel_epoch;
+    let result =
+        process_video_preview_scene(&mut session.decoder, session.duration, &task, &cancelled);
+    if cancelled() {
+        return true;
+    }
     match result {
         Ok(ready) => {
             if !preview_task_file_snapshot_matches(&task) {
                 send_video_preview_stale(&task, tx, repaint);
-                return;
+                return true;
             }
             let _ = tx.send(WorkerMsg::VideoPreviewReady(VideoPreviewReady {
                 session_id: task.session_id,
@@ -3086,14 +2391,40 @@ fn decode_video_preview_scene(
                 height: ready.height as u16,
             }));
             repaint.request_repaint();
+            false
         }
-        Err(_) => send_video_preview_failed(&task, tx, repaint),
+        Err(VideoFrameError::Cancelled) => true,
+        Err(error) => {
+            if !preview_task_file_snapshot_matches(&task) {
+                send_video_preview_stale(&task, tx, repaint);
+                return true;
+            }
+            let session_ended = matches!(
+                &error,
+                VideoFrameError::Permanent(_) | VideoFrameError::Limit { .. }
+            );
+            if session_ended {
+                let failure = VideoFailureDetail::from_error(&error);
+                tracing::debug!(
+                    id = %task.book_id.0.to_hex(),
+                    path = %task.path.display(),
+                    failure = %failure.reason,
+                    frames = ?failure.frames,
+                    packets = ?failure.packets,
+                    elapsed_ms = ?failure.elapsed.map(|value| value.as_millis()),
+                    "video preview terminal failure"
+                );
+            }
+            send_video_preview_failed(&task, session_ended, tx, repaint);
+            session_ended
+        }
     }
 }
 
 fn send_video_preview_failed(
     task: &VideoPreviewTask,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    session_ended: bool,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
 ) {
     let _ = tx.send(WorkerMsg::VideoPreviewFailed(VideoPreviewFailed {
@@ -3103,13 +2434,14 @@ fn send_video_preview_failed(
         expected_size: task.expected_size,
         expected_modified: task.expected_modified,
         scene_percent: task.scene_percent,
+        session_ended,
     }));
     repaint.request_repaint();
 }
 
 fn send_video_preview_stale(
     task: &VideoPreviewTask,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
 ) {
     let _ = tx.send(WorkerMsg::VideoPreviewStale(VideoPreviewFailed {
@@ -3119,6 +2451,7 @@ fn send_video_preview_stale(
         expected_size: task.expected_size,
         expected_modified: task.expected_modified,
         scene_percent: task.scene_percent,
+        session_ended: true,
     }));
     repaint.request_repaint();
 }
@@ -3261,207 +2594,11 @@ fn preview_file_snapshot_matches(
 
 struct VideoWorkerContext {
     shared: Arc<WorkerShared>,
-    tx: std::sync::mpsc::Sender<WorkerMsg>,
+    tx: ThumbResultSender,
     repaint: RepaintNotifier,
     generation: Arc<AtomicU64>,
     thumbnail_sem: Arc<Semaphore>,
     visible_artifact_ids: Arc<Mutex<HashSet<BookId>>>,
-}
-
-async fn video_worker_loop(
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<VideoReq>,
-    mut background_rx: tokio::sync::mpsc::UnboundedReceiver<VideoReq>,
-    context: VideoWorkerContext,
-) {
-    let VideoWorkerContext {
-        shared,
-        tx,
-        repaint,
-        generation,
-        thumbnail_sem,
-        visible_artifact_ids,
-    } = context;
-    let mut video_tasks = tokio::task::JoinSet::new();
-    let mut background_open = true;
-    loop {
-        let req = match tokio::select! {
-            biased;
-            req = rx.recv() => VideoLoopEvent::VisibleRequest(req),
-            req = background_rx.recv(), if background_open => VideoLoopEvent::BackgroundRequest(req),
-            joined = video_tasks.join_next(), if !video_tasks.is_empty() => {
-                VideoLoopEvent::TaskFinished(joined)
-            }
-        } {
-            VideoLoopEvent::TaskFinished(Some(Err(error))) => {
-                tracing::error!("video task join failed: {error}");
-                continue;
-            }
-            VideoLoopEvent::TaskFinished(_) => continue,
-            VideoLoopEvent::VisibleRequest(Some(req))
-            | VideoLoopEvent::BackgroundRequest(Some(req)) => req,
-            VideoLoopEvent::VisibleRequest(None) => break,
-            VideoLoopEvent::BackgroundRequest(None) => {
-                background_open = false;
-                continue;
-            }
-        };
-
-        let (task, task_gen, origin, _pending) = match req {
-            VideoReq::Task(task, task_gen, origin) => (
-                task,
-                task_gen,
-                origin,
-                PendingRequestGuard::new(Arc::clone(&shared.lanes), ThumbnailLane::Video),
-            ),
-            VideoReq::ClearCache => {
-                shared.lanes.reset_transient();
-                shared.mem_cache.clear();
-                shared.clear_video_in_flight();
-                tracing::debug!("video memory cache cleared");
-                continue;
-            }
-            VideoReq::RemoveCache(id) => {
-                shared.lanes.reset_transient();
-                let removed = shared.mem_cache.remove_by_book_id(&id);
-                shared.remove_in_flight_by_book_id(&id);
-                shared.remove_pruned_revisions_by_book_id(&id);
-                tracing::debug!(id = %id.0.to_hex(), removed, "video cache removed");
-                continue;
-            }
-            VideoReq::Shutdown => {
-                shared.lanes.reset_transient();
-                break;
-            }
-        };
-        if task_gen != generation.load(Ordering::Relaxed) {
-            continue;
-        }
-        let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
-        match lookup_video_cache(
-            &task,
-            &shared,
-            &generation,
-            task_gen,
-            task_artifact_generation,
-            origin,
-        ) {
-            VideoWorkResult::Ready { ready, .. } => {
-                if shared.artifact_generation.load(Ordering::Relaxed) != task_artifact_generation {
-                    continue;
-                }
-                handle_video_result(
-                    task,
-                    Ok(VideoWorkResult::Ready { ready, webp: None }),
-                    VideoResultContext {
-                        task_gen,
-                        task_artifact_generation,
-                        shared: &shared,
-                        generation: &generation,
-                        tx: &tx,
-                        repaint: &repaint,
-                        origin,
-                        visible_artifact_ids: &visible_artifact_ids,
-                    },
-                );
-                continue;
-            }
-            VideoWorkResult::Stale => {
-                if shared.artifact_generation.load(Ordering::Relaxed) != task_artifact_generation {
-                    continue;
-                }
-                send_video_stale(
-                    &task,
-                    task_gen,
-                    &tx,
-                    &repaint,
-                    &visible_artifact_ids,
-                    origin,
-                );
-                continue;
-            }
-            VideoWorkResult::FailedPermanent => {
-                if shared.artifact_generation.load(Ordering::Relaxed) != task_artifact_generation {
-                    continue;
-                }
-                emit_video_permanent_failure(
-                    &shared,
-                    &task,
-                    &tx,
-                    &repaint,
-                    &visible_artifact_ids,
-                    origin,
-                );
-                continue;
-            }
-            VideoWorkResult::Failed => {}
-        }
-        if shared.artifact_generation.load(Ordering::Relaxed) != task_artifact_generation {
-            continue;
-        }
-        tracing::debug!(
-            id = %task.book_id.0.to_hex(),
-            path = %task.path.display(),
-            "video lane enqueue"
-        );
-        let Some(flight) = shared.begin_video_task(&task) else {
-            tracing::trace!(id = %task.book_id.0.to_hex(), "duplicate video thumb task skipped");
-            continue;
-        };
-        let Some((permit, video_running)) = acquire_thumbnail_permit(
-            Arc::clone(&thumbnail_sem),
-            Arc::clone(&shared.lanes),
-            ThumbnailLane::Video,
-            None,
-            false,
-        )
-        .await
-        else {
-            tracing::error!("thumbnail semaphore closed");
-            drop(flight);
-            break;
-        };
-        let shared_for_task = Arc::clone(&shared);
-        let tx_for_task = tx.clone();
-        let repaint_for_task = repaint.clone();
-        let generation_for_task = Arc::clone(&generation);
-        let visible_artifact_ids_for_task = Arc::clone(&visible_artifact_ids);
-        video_tasks.spawn(async move {
-            let task_for_blocking = task.clone();
-            let generation_for_blocking = Arc::clone(&generation_for_task);
-            tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                path = %task.path.display(),
-                "video decode start"
-            );
-            let result = tokio::task::spawn_blocking(move || {
-                process_video_thumb(task_for_blocking, &generation_for_blocking, task_gen)
-            })
-            .await;
-            handle_video_result(
-                task,
-                result.map_err(|error| error.to_string()),
-                VideoResultContext {
-                    task_gen,
-                    task_artifact_generation,
-                    shared: &shared_for_task,
-                    generation: &generation_for_task,
-                    tx: &tx_for_task,
-                    repaint: &repaint_for_task,
-                    origin,
-                    visible_artifact_ids: &visible_artifact_ids_for_task,
-                },
-            );
-            drop(permit);
-            drop(video_running);
-            drop(flight);
-        });
-    }
-
-    while let Some(joined) = video_tasks.join_next().await {
-        if let Err(error) = joined {
-            tracing::error!("video task join failed during shutdown: {error}");
-        }
-    }
 }
 
 struct VideoResultContext<'a> {
@@ -3469,7 +2606,7 @@ struct VideoResultContext<'a> {
     task_artifact_generation: u64,
     shared: &'a WorkerShared,
     generation: &'a Arc<AtomicU64>,
-    tx: &'a std::sync::mpsc::Sender<WorkerMsg>,
+    tx: &'a ThumbResultSender,
     repaint: &'a RepaintNotifier,
     origin: RequestOrigin,
     visible_artifact_ids: &'a Arc<Mutex<HashSet<BookId>>>,
@@ -3552,7 +2689,8 @@ fn handle_video_result(
                     source_path: Arc::clone(&task.path),
                     file_size: task.expected_size,
                     modified: task.expected_modified,
-                    thumb: Some(DeferredThumbWrite { webp }),
+                    thumb: Some(DeferredThumbWrite::new(webp)),
+                    is_video_thumbnail: true,
                     page_map: None,
                 };
                 tokio::spawn(async move {
@@ -3576,26 +2714,43 @@ fn handle_video_result(
             if should_notify {
                 let _ = tx.send(WorkerMsg::FailedWithRevision {
                     book_id: task.book_id.clone(),
+                    task_generation: task_gen,
                     expected_size: task.expected_size,
                     expected_modified: task.expected_modified,
                     book_artifact_generation: task.book_artifact_generation,
+                    thumbnail_generation: 0,
+                    request_key: None,
                 });
             }
             if currently_visible {
                 repaint.request_repaint();
             }
         }
-        Ok(VideoWorkResult::FailedPermanent) => {
+        Ok(VideoWorkResult::FailedPermanent(failure)) => {
             if !thumb_task_file_snapshot_matches_video(&task) {
                 send_video_stale(&task, task_gen, tx, repaint, visible_artifact_ids, origin);
                 return;
             }
-            tracing::debug!(
-                id = %task.book_id.0.to_hex(),
-                path = %task.path.display(),
-                "video permanent failure"
+            if let Some(failure) = failure {
+                tracing::debug!(
+                    id = %task.book_id.0.to_hex(),
+                    path = %task.path.display(),
+                    failure = %failure.reason,
+                    frames = ?failure.frames,
+                    packets = ?failure.packets,
+                    elapsed_ms = ?failure.elapsed.map(|value| value.as_millis()),
+                    "video permanent failure"
+                );
+            }
+            emit_video_permanent_failure(
+                shared,
+                &task,
+                task_gen,
+                tx,
+                repaint,
+                visible_artifact_ids,
+                origin,
             );
-            emit_video_permanent_failure(shared, &task, tx, repaint, visible_artifact_ids, origin);
         }
     }
 }
@@ -3616,7 +2771,13 @@ fn lookup_video_cache(
         return VideoWorkResult::Stale;
     }
     let revision = SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-    shared.schedule_video_artifact_prune(&task.book_id, Arc::clone(&task.path), revision.clone());
+    shared.schedule_video_artifact_prune(
+        &task.book_id,
+        Arc::clone(&task.path),
+        revision.clone(),
+        task_artifact_generation,
+        task.book_artifact_generation,
+    );
     let _ = shared
         .mem_cache
         .prune_revisions_except(&task.book_id, &revision);
@@ -3638,6 +2799,7 @@ fn lookup_video_cache(
             ready: ReadyThumb {
                 book_id: task.book_id.clone(),
                 book_artifact_generation: task.book_artifact_generation,
+                thumbnail_generation: 0,
                 pixels: thumb.pixels,
                 width: thumb.width,
                 height: thumb.height,
@@ -3684,7 +2846,7 @@ fn lookup_video_cache(
         cache.has_failure_for_revision(&task.book_id, &revision, ArtifactKind::Thumbnail)
     }) {
         tracing::debug!(id = %task.book_id.0.to_hex(), "video thumbnail failure-cache hit");
-        return VideoWorkResult::FailedPermanent;
+        return VideoWorkResult::FailedPermanent(None);
     }
     tracing::debug!(id = %task.book_id.0.to_hex(), "video thumbnail cache miss");
     VideoWorkResult::Failed
@@ -3694,7 +2856,7 @@ fn send_video_ready(
     task: &VideoThumbTask,
     ready: ReadyThumb,
     task_gen: u64,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
     visible_artifact_ids: &Arc<Mutex<HashSet<BookId>>>,
     origin: RequestOrigin,
@@ -3716,7 +2878,7 @@ fn send_video_ready(
 fn send_video_stale(
     task: &VideoThumbTask,
     task_gen: u64,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
     visible_artifact_ids: &Arc<Mutex<HashSet<BookId>>>,
     origin: RequestOrigin,
@@ -3743,7 +2905,8 @@ fn send_video_stale(
 fn emit_video_permanent_failure(
     shared: &WorkerShared,
     task: &VideoThumbTask,
-    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    task_generation: u64,
+    tx: &ThumbResultSender,
     repaint: &RepaintNotifier,
     visible_artifact_ids: &Arc<Mutex<HashSet<BookId>>>,
     origin: RequestOrigin,
@@ -3753,9 +2916,12 @@ fn emit_video_permanent_failure(
     if origin.is_visible() || currently_visible {
         let _ = tx.send(WorkerMsg::FailedPermanentWithRevision {
             book_id: task.book_id.clone(),
+            task_generation,
             expected_size: task.expected_size,
             expected_modified: task.expected_modified,
             book_artifact_generation: task.book_artifact_generation,
+            thumbnail_generation: 0,
+            request_key: None,
         });
     }
     if currently_visible {
@@ -3767,32 +2933,45 @@ fn process_video_thumb(
     task: VideoThumbTask,
     generation: &Arc<AtomicU64>,
     task_generation: u64,
+    shared: &WorkerShared,
+    task_artifact_generation: u64,
 ) -> VideoWorkResult {
     if !thumb_task_file_snapshot_matches_video(&task) {
         return VideoWorkResult::Stale;
     }
     if task.expected_size == 0 {
-        return VideoWorkResult::FailedPermanent;
+        return VideoWorkResult::FailedPermanent(Some(VideoFailureDetail::reason(
+            "video source has an empty file snapshot",
+        )));
     }
 
-    let mut decoder = match VideoDecoder::open(task.path.as_ref())
-        .output_format(PixelFormat::Rgba)
-        .build()
+    let cancelled = || {
+        generation.load(Ordering::Acquire) != task_generation
+            || shared.artifact_generation.load(Ordering::Acquire) != task_artifact_generation
+            || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+    };
+    let mut decoder = match VideoFrameSource::open(task.path.as_ref(), task.target_width, cancelled)
     {
         Ok(decoder) => decoder,
+        Err(VideoFrameError::Cancelled) => return VideoWorkResult::Stale,
         Err(error) => {
-            return if video_decode_error_is_temporary(&error) {
-                VideoWorkResult::Failed
-            } else {
-                VideoWorkResult::FailedPermanent
-            };
+            if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
+                return VideoWorkResult::Stale;
+            }
+            return video_decode_failure(&error);
         }
     };
-    let Some(duration) = decoder
-        .duration_opt()
-        .filter(|duration| !duration.is_zero())
-    else {
-        return VideoWorkResult::FailedPermanent;
+    if cancelled() {
+        return VideoWorkResult::Stale;
+    }
+    let Some(duration) = decoder.duration().filter(|duration| !duration.is_zero()) else {
+        return if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
+            VideoWorkResult::Stale
+        } else {
+            VideoWorkResult::FailedPermanent(Some(VideoFailureDetail::reason(
+                "video duration is unavailable or zero",
+            )))
+        };
     };
     let position = duration.mul_f64(VIDEO_THUMB_POSITION_RATIO);
     tracing::debug!(
@@ -3801,117 +2980,52 @@ fn process_video_thumb(
         position_ms = position.as_millis(),
         "video seek"
     );
-    if let Err(error) = decoder.seek(position, SeekMode::Keyframe) {
-        return video_decode_failure(&error);
+    if let Err(error) = decoder.seek(position, cancelled) {
+        return if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
+            VideoWorkResult::Stale
+        } else {
+            video_decode_failure(&error)
+        };
     }
-    let Some(frame) = (match decoder.decode_one() {
+    let Some(decoded) = (match decoder.decode_at(position, cancelled) {
         Ok(frame) => frame,
-        Err(error) => return video_decode_failure(&error),
+        Err(error) => {
+            return if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
+                VideoWorkResult::Stale
+            } else {
+                video_decode_failure(&error)
+            };
+        }
     }) else {
-        return VideoWorkResult::FailedPermanent;
+        return if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
+            VideoWorkResult::Stale
+        } else {
+            VideoWorkResult::FailedPermanent(Some(VideoFailureDetail::reason(
+                "video ended before the thumbnail position",
+            )))
+        };
     };
-    if frame.format() != PixelFormat::Rgba || frame.width() == 0 || frame.height() == 0 {
-        return VideoWorkResult::FailedPermanent;
-    }
-    let Some(data) = frame.data_ref() else {
-        return VideoWorkResult::FailedPermanent;
-    };
-    let Some(row_bytes) = (frame.width() as usize).checked_mul(4) else {
-        return VideoWorkResult::FailedPermanent;
-    };
-    let Some(raw_bytes) = row_bytes.checked_mul(frame.height() as usize) else {
-        return VideoWorkResult::FailedPermanent;
-    };
-    if raw_bytes > MAX_THUMB_RAW_BYTES {
-        return VideoWorkResult::FailedPermanent;
-    }
-    let stride = frame.stride(0).unwrap_or(row_bytes);
-    let Some(required_bytes) = stride
-        .checked_mul(frame.height() as usize - 1)
-        .and_then(|bytes| bytes.checked_add(row_bytes))
-    else {
-        return VideoWorkResult::FailedPermanent;
-    };
-    if stride < row_bytes || data.len() < required_bytes {
-        return VideoWorkResult::FailedPermanent;
-    }
-    let mut pixels = Vec::with_capacity(raw_bytes);
-    for row in 0..frame.height() as usize {
-        let start = row * stride;
-        pixels.extend_from_slice(&data[start..start + row_bytes]);
-    }
-    let decoded = img::DecodedImage {
-        width: frame.width(),
-        height: frame.height(),
-        pixels,
-    };
-    let resized = match img::resize_to_width(decoded, task.target_width as u32) {
-        Ok(image) => image,
-        Err(_) => return VideoWorkResult::FailedPermanent,
-    };
-    if generation.load(Ordering::Relaxed) != task_generation
-        || !thumb_task_file_snapshot_matches_video(&task)
-    {
+    if cancelled() || !thumb_task_file_snapshot_matches_video(&task) {
         return VideoWorkResult::Stale;
     }
+    let webp = img::encode_webp(&decoded).ok();
     VideoWorkResult::Ready {
-        ready: ready_from_decoded(resized.clone(), task),
-        webp: img::encode_webp(&resized).ok(),
+        ready: ready_from_decoded(decoded, task),
+        webp,
     }
 }
 
 fn process_video_preview_scene(
-    decoder: &mut VideoDecoder,
+    decoder: &mut VideoFrameSource,
     duration: Duration,
     task: &VideoPreviewTask,
-) -> Result<img::DecodedImage, VideoWorkResult> {
+    cancelled: &impl Fn() -> bool,
+) -> Result<img::DecodedImage, VideoFrameError> {
     let position = duration.mul_f64(task.scene_percent as f64 / 100.0);
-    if let Err(error) = decoder.seek(position, SeekMode::Keyframe) {
-        return Err(video_decode_failure(&error));
-    }
-    let Some(frame) = (match decoder.decode_one() {
-        Ok(frame) => frame,
-        Err(error) => return Err(video_decode_failure(&error)),
-    }) else {
-        return Err(VideoWorkResult::FailedPermanent);
-    };
-    if frame.format() != PixelFormat::Rgba || frame.width() == 0 || frame.height() == 0 {
-        return Err(VideoWorkResult::FailedPermanent);
-    }
-    let Some(data) = frame.data_ref() else {
-        return Err(VideoWorkResult::FailedPermanent);
-    };
-    let Some(row_bytes) = (frame.width() as usize).checked_mul(4) else {
-        return Err(VideoWorkResult::FailedPermanent);
-    };
-    let Some(raw_bytes) = row_bytes.checked_mul(frame.height() as usize) else {
-        return Err(VideoWorkResult::FailedPermanent);
-    };
-    if raw_bytes > MAX_THUMB_RAW_BYTES {
-        return Err(VideoWorkResult::FailedPermanent);
-    }
-    let stride = frame.stride(0).unwrap_or(row_bytes);
-    let Some(required_bytes) = stride
-        .checked_mul(frame.height() as usize - 1)
-        .and_then(|bytes| bytes.checked_add(row_bytes))
-    else {
-        return Err(VideoWorkResult::FailedPermanent);
-    };
-    if stride < row_bytes || data.len() < required_bytes {
-        return Err(VideoWorkResult::FailedPermanent);
-    }
-    let mut pixels = Vec::with_capacity(raw_bytes);
-    for row in 0..frame.height() as usize {
-        let start = row * stride;
-        pixels.extend_from_slice(&data[start..start + row_bytes]);
-    }
-    let decoded = img::DecodedImage {
-        width: frame.width(),
-        height: frame.height(),
-        pixels,
-    };
-    img::resize_to_width(decoded, task.target_width as u32)
-        .map_err(|_| VideoWorkResult::FailedPermanent)
+    decoder.seek(position, cancelled)?;
+    decoder
+        .decode_at(position, cancelled)?
+        .ok_or_else(|| VideoFrameError::Permanent("video ended before the preview position".into()))
 }
 
 enum VideoWorkResult {
@@ -3921,24 +3035,51 @@ enum VideoWorkResult {
     },
     Stale,
     Failed,
-    FailedPermanent,
+    FailedPermanent(Option<VideoFailureDetail>),
 }
 
-fn video_decode_error_is_temporary(error: &ff_decode::DecodeError) -> bool {
-    matches!(
-        error,
-        ff_decode::DecodeError::FileNotFound { .. }
-            | ff_decode::DecodeError::Io(_)
-            | ff_decode::DecodeError::DecodingFailed { .. }
-            | ff_decode::DecodeError::SeekFailed { .. }
-    )
+struct VideoFailureDetail {
+    reason: String,
+    frames: Option<usize>,
+    packets: Option<usize>,
+    elapsed: Option<Duration>,
 }
 
-fn video_decode_failure(error: &ff_decode::DecodeError) -> VideoWorkResult {
-    if video_decode_error_is_temporary(error) {
-        VideoWorkResult::Failed
-    } else {
-        VideoWorkResult::FailedPermanent
+impl VideoFailureDetail {
+    fn reason(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            frames: None,
+            packets: None,
+            elapsed: None,
+        }
+    }
+
+    fn from_error(error: &VideoFrameError) -> Self {
+        match error {
+            VideoFrameError::Permanent(reason) => Self::reason(reason.clone()),
+            VideoFrameError::Limit {
+                frames,
+                packets,
+                elapsed,
+            } => Self {
+                reason: "video decode limit exceeded".into(),
+                frames: Some(*frames),
+                packets: Some(*packets),
+                elapsed: Some(*elapsed),
+            },
+            VideoFrameError::Cancelled | VideoFrameError::Io(_) => Self::reason(error.to_string()),
+        }
+    }
+}
+
+fn video_decode_failure(error: &VideoFrameError) -> VideoWorkResult {
+    match error {
+        VideoFrameError::Cancelled => VideoWorkResult::Stale,
+        VideoFrameError::Io(_) => VideoWorkResult::Failed,
+        VideoFrameError::Permanent(_) | VideoFrameError::Limit { .. } => {
+            VideoWorkResult::FailedPermanent(Some(VideoFailureDetail::from_error(error)))
+        }
     }
 }
 
@@ -4065,8 +3206,7 @@ impl ThumbnailLaneState {
         }
     }
 
-    fn update_global_goal(&self, path: &Path) {
-        let medium = detect_storage_medium_cached(path);
+    fn update_global_goal(&self, path: &Path, medium: StorageMedium) {
         let medium_name = match medium {
             StorageMedium::Hdd => "hdd",
             StorageMedium::Ssd => "ssd",
@@ -4163,7 +3303,7 @@ impl ThumbnailLaneState {
         }
     }
 
-    fn mark_waiting(&self, lane: ThumbnailLane) {
+    fn mark_waiting(&self, lane: ThumbnailLane, _origin: RequestOrigin) {
         let mut state = self
             .progress
             .lock()
@@ -4172,7 +3312,7 @@ impl ThumbnailLaneState {
         Self::refresh_start_pending(&mut state);
     }
 
-    fn mark_request_pending(&self, lane: ThumbnailLane) {
+    fn mark_request_pending(&self, lane: ThumbnailLane, _origin: RequestOrigin) {
         let mut state = self
             .progress
             .lock()
@@ -4180,7 +3320,7 @@ impl ThumbnailLaneState {
         Self::progress_mut(&mut state, lane).pending_requests += 1;
     }
 
-    fn retire_request_pending(&self, lane: ThumbnailLane) {
+    fn retire_request_pending(&self, lane: ThumbnailLane, _origin: RequestOrigin) {
         let mut state = self
             .progress
             .lock()
@@ -4191,7 +3331,7 @@ impl ThumbnailLaneState {
         self.wake.notify_waiters();
     }
 
-    fn cancel_waiting(&self, lane: ThumbnailLane) {
+    fn cancel_waiting(&self, lane: ThumbnailLane, _origin: RequestOrigin) {
         let mut state = self
             .progress
             .lock()
@@ -4223,7 +3363,11 @@ impl ThumbnailLaneState {
         state.image.running + state.video.running
     }
 
-    fn try_started(self: &Arc<Self>, lane: ThumbnailLane) -> Option<LaneRunningGuard> {
+    fn try_started(
+        self: &Arc<Self>,
+        lane: ThumbnailLane,
+        origin: RequestOrigin,
+    ) -> Option<LaneRunningGuard> {
         let mut state = self
             .progress
             .lock()
@@ -4249,10 +3393,11 @@ impl ThumbnailLaneState {
         Some(LaneRunningGuard {
             lanes: Arc::clone(self),
             lane,
+            origin,
         })
     }
 
-    fn finished(&self, lane: ThumbnailLane) {
+    fn finished(&self, lane: ThumbnailLane, _origin: RequestOrigin) {
         let mut state = self
             .progress
             .lock()
@@ -4282,17 +3427,22 @@ impl ThumbnailLaneState {
 struct PendingRequestGuard {
     lanes: Arc<ThumbnailLaneState>,
     lane: ThumbnailLane,
+    origin: RequestOrigin,
 }
 
 impl PendingRequestGuard {
-    fn new(lanes: Arc<ThumbnailLaneState>, lane: ThumbnailLane) -> Self {
-        Self { lanes, lane }
+    fn new(lanes: Arc<ThumbnailLaneState>, lane: ThumbnailLane, origin: RequestOrigin) -> Self {
+        Self {
+            lanes,
+            lane,
+            origin,
+        }
     }
 }
 
 impl Drop for PendingRequestGuard {
     fn drop(&mut self) {
-        self.lanes.retire_request_pending(self.lane);
+        self.lanes.retire_request_pending(self.lane, self.origin);
     }
 }
 
@@ -4302,15 +3452,16 @@ async fn acquire_thumbnail_permit(
     lane: ThumbnailLane,
     display_mailbox: Option<Arc<DisplayThumbMailbox>>,
     display_only: bool,
+    origin: RequestOrigin,
 ) -> Option<(tokio::sync::OwnedSemaphorePermit, LaneRunningGuard)> {
-    lanes.mark_waiting(lane);
+    lanes.mark_waiting(lane, origin);
     loop {
         let notified = lanes.wake.notified();
         if let Some(display_mailbox) = display_mailbox.as_ref() {
             let display_notified = display_mailbox.wake.notified();
             let has_display_work = display_mailbox.has_pending();
             if display_only && !has_display_work {
-                lanes.cancel_waiting(lane);
+                lanes.cancel_waiting(lane, origin);
                 return None;
             }
             if !display_only && has_display_work {
@@ -4320,13 +3471,13 @@ async fn acquire_thumbnail_permit(
             if lanes.may_start(lane) {
                 match Arc::clone(&semaphore).try_acquire_owned() {
                     Ok(permit) => {
-                        if let Some(running) = lanes.try_started(lane) {
+                        if let Some(running) = lanes.try_started(lane, origin) {
                             return Some((permit, running));
                         }
                         drop(permit);
                     }
                     Err(tokio::sync::TryAcquireError::Closed) => {
-                        lanes.cancel_waiting(lane);
+                        lanes.cancel_waiting(lane, origin);
                         return None;
                     }
                     Err(tokio::sync::TryAcquireError::NoPermits) => {}
@@ -4341,13 +3492,13 @@ async fn acquire_thumbnail_permit(
         if lanes.may_start(lane) {
             match Arc::clone(&semaphore).try_acquire_owned() {
                 Ok(permit) => {
-                    if let Some(running) = lanes.try_started(lane) {
+                    if let Some(running) = lanes.try_started(lane, origin) {
                         return Some((permit, running));
                     }
                     drop(permit);
                 }
                 Err(tokio::sync::TryAcquireError::Closed) => {
-                    lanes.cancel_waiting(lane);
+                    lanes.cancel_waiting(lane, origin);
                     return None;
                 }
                 Err(tokio::sync::TryAcquireError::NoPermits) => {}
@@ -4360,11 +3511,12 @@ async fn acquire_thumbnail_permit(
 struct LaneRunningGuard {
     lanes: Arc<ThumbnailLaneState>,
     lane: ThumbnailLane,
+    origin: RequestOrigin,
 }
 
 impl Drop for LaneRunningGuard {
     fn drop(&mut self) {
-        self.lanes.finished(self.lane);
+        self.lanes.finished(self.lane, self.origin);
     }
 }
 
@@ -4376,6 +3528,7 @@ struct WorkerShared {
     page_map_coordinator: Arc<PageMapCoordinator>,
     artifact_generation: Arc<AtomicU64>,
     book_artifact_generations: BookArtifactGenerations,
+    thumbnail_generations: ThumbnailGenerations,
     artifact_gate: Arc<RwLock<()>>,
     lanes: Arc<ThumbnailLaneState>,
     next_flight_id: AtomicU64,
@@ -4390,15 +3543,16 @@ impl WorkerShared {
         current_book_artifact_generation(&self.book_artifact_generations, id) == expected
     }
 
-    fn begin_task(&self, task: &ThumbTask) -> Option<TaskFlightGuard> {
-        let key = ThumbTaskKey::from_task(task);
-        let mut guard = match self.in_flight.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                tracing::error!("thumb worker in-flight mutex poisoned");
-                return None;
-            }
-        };
+    fn is_thumbnail_current(&self, id: &BookId, expected: u64) -> bool {
+        current_thumbnail_generation(&self.thumbnail_generations, id) == expected
+    }
+
+    fn begin_task(&self, task: &ThumbTask, task_generation: u64) -> Option<TaskFlightGuard> {
+        let key = ThumbTaskKey::from_task(task, task_generation);
+        let mut guard = self.in_flight.lock().unwrap_or_else(|error| {
+            tracing::error!("thumb worker in-flight mutex poisoned; recovering state");
+            error.into_inner()
+        });
         if guard.iter().any(|(existing, _)| existing == &key) {
             return None;
         }
@@ -4430,25 +3584,13 @@ impl WorkerShared {
         ))
     }
 
-    fn clear_in_flight(&self) {
-        if let Ok(mut guard) = self.in_flight.lock() {
-            guard.clear();
-        }
-        if let Ok(mut guard) = self.video_in_flight.lock() {
-            guard.clear();
-        }
-    }
-
     fn clear_video_in_flight(&self) {
         if let Ok(mut guard) = self.video_in_flight.lock() {
             guard.clear();
         }
     }
 
-    fn remove_in_flight_by_book_id(&self, id: &BookId) {
-        if let Ok(mut guard) = self.in_flight.lock() {
-            guard.retain(|(key, _)| &key.book_id != id);
-        }
+    fn remove_video_in_flight_by_book_id(&self, id: &BookId) {
         if let Ok(mut guard) = self.video_in_flight.lock() {
             guard.retain(|(key, _)| &key.book_id != id);
         }
@@ -4459,10 +3601,14 @@ impl WorkerShared {
         id: &BookId,
         source_path: Arc<Path>,
         source_revision: SourceRevision,
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
     ) {
         let key = ArtifactPruneKey {
             book_id: id.clone(),
             source_revision: source_revision.clone(),
+            artifact_generation: task_artifact_generation,
+            book_artifact_generation: task_book_artifact_generation,
         };
         let mut guard = match self.pruned_revisions.lock() {
             Ok(guard) => guard,
@@ -4477,6 +3623,8 @@ impl WorkerShared {
                 id: id.clone(),
                 source_path,
                 source_revision,
+                task_artifact_generation,
+                task_book_artifact_generation,
             })
             .is_err()
         {
@@ -4489,10 +3637,14 @@ impl WorkerShared {
         id: &BookId,
         source_path: Arc<Path>,
         source_revision: SourceRevision,
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
     ) {
         let key = ArtifactPruneKey {
             book_id: id.clone(),
             source_revision: source_revision.clone(),
+            artifact_generation: task_artifact_generation,
+            book_artifact_generation: task_book_artifact_generation,
         };
         let mut guard = match self.pruned_revisions.lock() {
             Ok(guard) => guard,
@@ -4507,6 +3659,8 @@ impl WorkerShared {
                 id: id.clone(),
                 source_path,
                 source_revision,
+                task_artifact_generation,
+                task_book_artifact_generation,
             })
             .is_err()
         {
@@ -4514,16 +3668,32 @@ impl WorkerShared {
         }
     }
 
-    fn clear_pruned_revisions(&self) {
+    fn remove_pruned_revisions_by_artifact_generation(&self, retired_generation: u64) {
         if let Ok(mut guard) = self.pruned_revisions.lock() {
-            guard.clear();
+            guard.retain(|key| key.artifact_generation != retired_generation);
         }
     }
 
-    fn remove_pruned_revisions_by_book_id(&self, id: &BookId) {
+    fn remove_pruned_revisions_by_book_id(&self, id: &BookId, retired_generation: Option<u64>) {
+        let Some(retired_generation) = retired_generation else {
+            return;
+        };
         if let Ok(mut guard) = self.pruned_revisions.lock() {
-            guard.retain(|key| &key.book_id != id);
+            guard.retain(|key| {
+                &key.book_id != id || key.book_artifact_generation != retired_generation
+            });
         }
+    }
+
+    fn retry_pruned_revision(&self, key: &ArtifactPruneKey) {
+        if let Ok(mut guard) = self.pruned_revisions.lock() {
+            guard.remove(key);
+        }
+    }
+
+    fn is_pruned_revision_current(&self, key: &ArtifactPruneKey) -> bool {
+        key.artifact_generation == self.artifact_generation.load(Ordering::Relaxed)
+            && self.is_book_artifact_current(&key.book_id, key.book_artifact_generation)
     }
 
     fn prune_obsolete_artifacts(
@@ -4531,53 +3701,92 @@ impl WorkerShared {
         id: &BookId,
         source_path: &Path,
         source_revision: &SourceRevision,
-    ) {
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
+    ) -> bool {
+        if task_artifact_generation != self.artifact_generation.load(Ordering::Relaxed)
+            || !self.is_book_artifact_current(id, task_book_artifact_generation)
+        {
+            return false;
+        }
         let is_folder_book = matches!(book_source_kind(source_path), BookSourceKind::Folder);
         let Ok(snapshot) = FileSnapshot::read(source_path) else {
-            return;
+            return false;
         };
         let snapshot_size = if is_folder_book { 0 } else { snapshot.size };
         if SourceRevision::from_file_state(snapshot_size, snapshot.modified) != *source_revision {
-            return;
+            return false;
         }
 
-        let _gate = self.artifact_gate.write();
-        let Ok(snapshot) = FileSnapshot::read(source_path) else {
-            return;
-        };
-        let snapshot_size = if is_folder_book { 0 } else { snapshot.size };
-        if SourceRevision::from_file_state(snapshot_size, snapshot.modified) != *source_revision {
-            return;
-        }
-
-        let thumbs = self
-            .disk_cache
-            .prune_thumbs_except(id, snapshot_size, snapshot.modified);
-        let page_maps = self
+        let thumb_candidates =
+            self.disk_cache
+                .obsolete_thumb_candidates(id, snapshot_size, snapshot.modified);
+        let page_map_candidates = self
             .page_map_cache
             .as_ref()
-            .map(|cache| cache.prune_page_maps_except_revision(id, source_revision));
-        let failures = self
+            .map(|cache| cache.obsolete_page_map_candidates(id, source_revision));
+        let failure_candidates = self
             .artifact_failure_cache
             .as_ref()
-            .map(|cache| cache.prune_failures_except_revision(id, source_revision));
+            .map(|cache| cache.obsolete_failure_candidates(id, source_revision));
 
-        let thumb_removed = log_prune_result("thumbnail", id, thumbs);
-        let page_map_removed = page_maps
+        let _gate = self.artifact_gate.write();
+        if task_artifact_generation != self.artifact_generation.load(Ordering::Relaxed)
+            || !self.is_book_artifact_current(id, task_book_artifact_generation)
+        {
+            return false;
+        }
+        let Ok(snapshot) = FileSnapshot::read(source_path) else {
+            return false;
+        };
+        let snapshot_size = if is_folder_book { 0 } else { snapshot.size };
+        if SourceRevision::from_file_state(snapshot_size, snapshot.modified) != *source_revision {
+            return false;
+        }
+
+        let thumbs = thumb_candidates.and_then(|candidates| {
+            self.disk_cache.remove_obsolete_thumb_candidates(
+                id,
+                snapshot_size,
+                snapshot.modified,
+                &candidates,
+            )
+        });
+        let page_maps = self.page_map_cache.as_ref().map(|cache| {
+            page_map_candidates
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .and_then(|candidates| {
+                    cache.remove_obsolete_page_map_candidates(id, source_revision, &candidates)
+                })
+        });
+        let failures = self.artifact_failure_cache.as_ref().map(|cache| {
+            failure_candidates
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .and_then(|candidates| {
+                    cache.remove_obsolete_failure_candidates(id, source_revision, &candidates)
+                })
+        });
+
+        let thumb_result = log_prune_result("thumbnail", id, thumbs);
+        let page_map_result = page_maps
             .map(|result| log_prune_result("page-map", id, result))
-            .unwrap_or(0);
-        let failure_removed = failures
+            .unwrap_or(Ok(0));
+        let failure_result = failures
             .map(|result| log_prune_result("artifact failure", id, result))
-            .unwrap_or(0);
-        if thumb_removed + page_map_removed + failure_removed > 0 {
+            .unwrap_or(Ok(0));
+        let removed = thumb_result.as_ref().copied().unwrap_or(0)
+            + page_map_result.as_ref().copied().unwrap_or(0)
+            + failure_result.as_ref().copied().unwrap_or(0);
+        if removed > 0 {
             tracing::debug!(
                 id = %id.0.to_hex(),
-                thumb_removed,
-                page_map_removed,
-                failure_removed,
+                thumb_removed = thumb_result.as_ref().copied().unwrap_or(0),
+                page_map_removed = page_map_result.as_ref().copied().unwrap_or(0),
+                failure_removed = failure_result.as_ref().copied().unwrap_or(0),
                 "obsolete artifact revisions pruned"
             );
         }
+        thumb_result.is_ok() && page_map_result.is_ok() && failure_result.is_ok()
     }
 
     fn prune_video_obsolete_artifacts(
@@ -4585,47 +3794,83 @@ impl WorkerShared {
         id: &BookId,
         source_path: &Path,
         source_revision: &SourceRevision,
-    ) {
+        task_artifact_generation: u64,
+        task_book_artifact_generation: u64,
+    ) -> bool {
+        if task_artifact_generation != self.artifact_generation.load(Ordering::Relaxed)
+            || !self.is_book_artifact_current(id, task_book_artifact_generation)
+        {
+            return false;
+        }
         let Ok(snapshot) = FileSnapshot::read(source_path) else {
-            return;
+            return false;
         };
         if SourceRevision::from_file_state(snapshot.size, snapshot.modified) != *source_revision {
-            return;
+            return false;
         }
 
-        let _gate = self.artifact_gate.write();
-        let Ok(snapshot) = FileSnapshot::read(source_path) else {
-            return;
-        };
-        if SourceRevision::from_file_state(snapshot.size, snapshot.modified) != *source_revision {
-            return;
-        }
-
-        let thumbs = self
-            .disk_cache
-            .prune_thumbs_except(id, snapshot.size, snapshot.modified);
-        let failures = self
+        let thumb_candidates =
+            self.disk_cache
+                .obsolete_thumb_candidates(id, snapshot.size, snapshot.modified);
+        let failure_candidates = self
             .artifact_failure_cache
             .as_ref()
-            .map(|cache| cache.prune_failures_except_revision(id, source_revision));
-        let thumb_removed = log_prune_result("video thumbnail", id, thumbs);
-        let failure_removed = failures
+            .map(|cache| cache.obsolete_failure_candidates(id, source_revision));
+
+        let _gate = self.artifact_gate.write();
+        if task_artifact_generation != self.artifact_generation.load(Ordering::Relaxed)
+            || !self.is_book_artifact_current(id, task_book_artifact_generation)
+        {
+            return false;
+        }
+        let Ok(snapshot) = FileSnapshot::read(source_path) else {
+            return false;
+        };
+        if SourceRevision::from_file_state(snapshot.size, snapshot.modified) != *source_revision {
+            return false;
+        }
+
+        let thumbs = thumb_candidates.and_then(|candidates| {
+            self.disk_cache.remove_obsolete_thumb_candidates(
+                id,
+                snapshot.size,
+                snapshot.modified,
+                &candidates,
+            )
+        });
+        let failures = self.artifact_failure_cache.as_ref().map(|cache| {
+            failure_candidates
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .and_then(|candidates| {
+                    cache.remove_obsolete_failure_candidates(id, source_revision, &candidates)
+                })
+        });
+        let thumb_result = log_prune_result("video thumbnail", id, thumbs);
+        let failure_result = failures
             .map(|result| log_prune_result("video artifact failure", id, result))
-            .unwrap_or(0);
-        if thumb_removed + failure_removed > 0 {
+            .unwrap_or(Ok(0));
+        if thumb_result.as_ref().copied().unwrap_or(0)
+            + failure_result.as_ref().copied().unwrap_or(0)
+            > 0
+        {
             tracing::debug!(
                 id = %id.0.to_hex(),
-                thumb_removed,
-                failure_removed,
+                thumb_removed = thumb_result.as_ref().copied().unwrap_or(0),
+                failure_removed = failure_result.as_ref().copied().unwrap_or(0),
                 "obsolete video artifact revisions pruned"
             );
         }
+        thumb_result.is_ok() && failure_result.is_ok()
     }
 }
 
-fn log_prune_result(artifact: &str, id: &BookId, result: anyhow::Result<usize>) -> usize {
+fn log_prune_result(
+    artifact: &str,
+    id: &BookId,
+    result: anyhow::Result<usize>,
+) -> anyhow::Result<usize> {
     match result {
-        Ok(removed) => removed,
+        Ok(removed) => Ok(removed),
         Err(error) => {
             tracing::debug!(
                 id = %id.0.to_hex(),
@@ -4633,17 +3878,23 @@ fn log_prune_result(artifact: &str, id: &BookId, result: anyhow::Result<usize>) 
                 error = %error,
                 "obsolete artifact revision prune failed"
             );
-            0
+            Err(error)
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ThumbTaskKey {
-    book_id: BookId,
-    target_width: u16,
-    expected_size: u64,
-    expected_modified: Option<SystemTime>,
+pub struct ThumbTaskKey {
+    pub(crate) book_id: BookId,
+    pub(crate) path: Arc<Path>,
+    pub(crate) cover_setting: CoverSetting,
+    pub(crate) target_width: u16,
+    pub(crate) expected_size: u64,
+    pub(crate) expected_modified: Option<SystemTime>,
+    pub(crate) bypass_cache: bool,
+    pub(crate) task_generation: u64,
+    pub(crate) book_artifact_generation: u64,
+    pub(crate) thumbnail_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -4658,15 +3909,23 @@ struct VideoThumbTaskKey {
 struct ArtifactPruneKey {
     book_id: BookId,
     source_revision: SourceRevision,
+    artifact_generation: u64,
+    book_artifact_generation: u64,
 }
 
 impl ThumbTaskKey {
-    fn from_task(task: &ThumbTask) -> Self {
+    fn from_task(task: &ThumbTask, task_generation: u64) -> Self {
         Self {
             book_id: task.book_id.clone(),
+            path: Arc::clone(&task.path),
+            cover_setting: task.cover_setting,
             target_width: task.target_width,
             expected_size: task.expected_size,
             expected_modified: task.expected_modified,
+            bypass_cache: task.bypass_cache,
+            task_generation,
+            book_artifact_generation: task.book_artifact_generation,
+            thumbnail_generation: task.thumbnail_generation,
         }
     }
 }
@@ -4829,7 +4088,7 @@ fn decode_book_cover_thumbnail(
             Ok(img::DecodedImage {
                 width,
                 height,
-                pixels,
+                pixels: Bgra8Pixels::from_bgra(pixels).map_err(anyhow::Error::msg)?,
             })
         }
     }
@@ -4837,6 +4096,18 @@ fn decode_book_cover_thumbnail(
 
 struct DeferredThumbWrite {
     webp: Vec<u8>,
+    thumbnail_generations: Option<ThumbnailGenerations>,
+    thumbnail_generation: u64,
+}
+
+impl DeferredThumbWrite {
+    fn new(webp: Vec<u8>) -> Self {
+        Self {
+            webp,
+            thumbnail_generations: None,
+            thumbnail_generation: 0,
+        }
+    }
 }
 
 enum DeferredPageMap {
@@ -4865,6 +4136,7 @@ struct DeferredCache {
     file_size: u64,
     modified: Option<SystemTime>,
     thumb: Option<DeferredThumbWrite>,
+    is_video_thumbnail: bool,
     page_map: Option<DeferredPageMap>,
 }
 
@@ -4885,12 +4157,14 @@ impl DeferredCache {
             file_size,
             modified,
             thumb,
+            is_video_thumbnail,
             page_map,
         } = self;
-        let is_video_thumbnail = page_map.is_none();
         if let Some(thumb) = thumb {
             let id = id.clone();
             let disk_cache = Arc::clone(&disk_cache);
+            let thumbnail_generations = thumb.thumbnail_generations;
+            let thumbnail_generation = thumb.thumbnail_generation;
             let generation = Arc::clone(&generation);
             let artifact_generation = Arc::clone(&artifact_generation);
             let book_artifact_generations = Arc::clone(&book_artifact_generations);
@@ -4909,6 +4183,11 @@ impl DeferredCache {
                 if current_book_artifact_generation(&book_artifact_generations, &id)
                     != task_book_artifact_generation
                 {
+                    return;
+                }
+                if thumbnail_generations.as_ref().is_some_and(|generations| {
+                    current_thumbnail_generation(generations, &id) != thumbnail_generation
+                }) {
                     return;
                 }
                 let Ok(snapshot) = FileSnapshot::read(&source_path) else {
@@ -4972,413 +4251,17 @@ impl DeferredCache {
 
 // ── サムネイル生成処理 ────────────────────────────────────────────────────────
 
-fn process_thumb(
-    task: ThumbTask,
-    shared: &WorkerShared,
-    generation: &Arc<AtomicU64>,
-    task_generation: u64,
-    origin: RequestOrigin,
-) -> (WorkerMsg, Option<DeferredCache>) {
-    let id = &task.book_id;
-    let source_revision =
-        SourceRevision::from_file_state(task.expected_size, task.expected_modified);
-
-    if !shared.is_book_artifact_current(id, task.book_artifact_generation) {
-        return (WorkerMsg::Stale(task.book_id.clone()), None);
-    }
-
-    // 要求後に差し替わった古い結果は UI に返さない。
-    if !thumb_task_file_snapshot_matches(&task) {
-        let id_hex = id.0.to_hex();
-        tracing::debug!(
-            id = &id_hex[..8],
-            path = %task.path.display(),
-            "thumbnail task stale; file snapshot changed"
-        );
-        return (WorkerMsg::Stale(id.clone()), None);
-    }
-
-    shared.schedule_artifact_prune(id, Arc::clone(&task.path), source_revision.clone());
-
-    let source_kind = book_source_kind(&task.path);
-    let is_folder_book = matches!(source_kind, BookSourceKind::Folder);
-    let is_zip_like = matches!(source_kind, BookSourceKind::Zip);
-    let is_epub = matches!(source_kind, BookSourceKind::Epub);
-    let is_page_map_supported_source = matches!(
-        source_kind,
-        BookSourceKind::Folder | BookSourceKind::Zip | BookSourceKind::Rar | BookSourceKind::Epub
-    );
-    let page_map_cache = if is_page_map_supported_source {
-        shared.page_map_cache.as_ref()
-    } else {
-        None
-    };
-    let page_map_cached_page_count = if !task.bypass_cache {
-        page_map_cache.and_then(|cache| {
-            cache
-                .get_page_map_for_revision(id, &source_revision)
-                .map(|page_map| page_map.page_count())
-        })
-    } else {
-        None
-    };
-    let page_map_cached = page_map_cached_page_count.is_some();
-    let page_map_cache_hit = page_map_cached_page_count.map(|page_count| PageMapStatus {
-        book_id: task.book_id.clone(),
-        source_revision: source_revision.clone(),
-        task_generation,
-        task_artifact_generation: shared.artifact_generation.load(Ordering::Relaxed),
-        task_book_artifact_generation: task.book_artifact_generation,
-        failed: false,
-        page_count: Some(page_count),
-    });
-    let task_for_page_map_cache_hit = task.clone();
-    let attach_page_map_cache_hit =
-        |result: (WorkerMsg, Option<DeferredCache>), status: Option<PageMapStatus>| {
-            let (msg, deferred) = result;
-            let deferred = match (deferred, status) {
-                (Some(mut deferred), Some(status)) => {
-                    deferred.page_map = Some(DeferredPageMap::Cached(status));
-                    Some(deferred)
-                }
-                (None, Some(status)) => Some(DeferredCache {
-                    generation: Arc::clone(generation),
-                    artifact_generation: Arc::clone(&shared.artifact_generation),
-                    book_artifact_generations: Arc::clone(&shared.book_artifact_generations),
-                    artifact_gate: Arc::clone(&shared.artifact_gate),
-                    page_map_coordinator: Arc::clone(&shared.page_map_coordinator),
-                    task_generation,
-                    task_artifact_generation: status.task_artifact_generation,
-                    task_book_artifact_generation: status.task_book_artifact_generation,
-                    disk_cache: Arc::clone(&shared.disk_cache),
-                    id: task_for_page_map_cache_hit.book_id.clone(),
-                    source_path: Arc::clone(&task_for_page_map_cache_hit.path),
-                    file_size: task_for_page_map_cache_hit.expected_size,
-                    modified: task_for_page_map_cache_hit.expected_modified,
-                    thumb: None,
-                    page_map: Some(DeferredPageMap::Cached(status)),
-                }),
-                (deferred, None) => deferred,
-            };
-            (msg, deferred)
-        };
-    let page_map_failed = !task.bypass_cache
-        && shared.artifact_failure_cache.as_ref().is_some_and(|cache| {
-            cache.has_failure_for_revision(id, &source_revision, ArtifactKind::PageMap)
-        });
-    if page_map_failed {
-        tracing::debug!(
-            id = %id.0.to_hex(),
-            path = %task.path.display(),
-            source_revision = ?source_revision,
-            "thumbnail request skips page-map generation by failure cache"
-        );
-    }
-
-    let memory_thumb = if !task.bypass_cache {
-        let _gate = shared.artifact_gate.read();
-        shared.mem_cache.get(id, task.target_width)
-    } else {
-        None
-    };
-    if let Some(thumb) = memory_thumb {
-        if generation.load(Ordering::Relaxed) != task_generation {
-            return (WorkerMsg::Stale(id.clone()), None);
-        }
-        let deferred = if !page_map_cached && !page_map_failed {
-            page_map_cache.and_then(|cache| {
-                page_map_cache_miss_deferred(
-                    &task,
-                    &source_revision,
-                    shared,
-                    generation,
-                    task_generation,
-                    Arc::clone(cache),
-                )
-            })
-        } else {
-            None
-        };
-        return attach_page_map_cache_hit(
-            (
-                WorkerMsg::Ready(ReadyThumb {
-                    book_id: id.clone(),
-                    book_artifact_generation: task.book_artifact_generation,
-                    pixels: thumb.pixels,
-                    width: thumb.width,
-                    height: thumb.height,
-                    expected_size: task.expected_size,
-                    expected_modified: task.expected_modified,
-                    generated: false,
-                }),
-                deferred,
-            ),
-            page_map_cache_hit,
-        );
-    }
-
-    let disk_thumb = if !task.bypass_cache {
-        let _gate = shared.artifact_gate.read();
-        shared
-            .disk_cache
-            .get_thumb(id, task.expected_size, task.expected_modified)
-    } else {
-        None
-    };
-    if let Some(webp_bytes) = disk_thumb {
-        match img::decode_webp(&webp_bytes) {
-            Ok(decoded) => {
-                if generation.load(Ordering::Relaxed) != task_generation {
-                    return (WorkerMsg::Stale(id.clone()), None);
-                }
-                let deferred = if !page_map_cached && !page_map_failed {
-                    page_map_cache.and_then(|cache| {
-                        page_map_cache_miss_deferred(
-                            &task,
-                            &source_revision,
-                            shared,
-                            generation,
-                            task_generation,
-                            Arc::clone(cache),
-                        )
-                    })
-                } else {
-                    None
-                };
-                return attach_page_map_cache_hit(
-                    (
-                        store_and_ready(decoded, task, shared, origin.is_visible(), false),
-                        deferred,
-                    ),
-                    page_map_cache_hit,
-                );
-            }
-            Err(_) => {
-                let id_hex = id.0.to_hex();
-                tracing::warn!(id = &id_hex[..8], "broken disk cache entry, re-generating");
-            }
-        }
-    }
-
-    if !task.bypass_cache
-        && shared.artifact_failure_cache.as_ref().is_some_and(|cache| {
-            cache.has_failure_for_revision(id, &source_revision, ArtifactKind::Thumbnail)
-        })
-    {
-        tracing::debug!(
-            id = %id.0.to_hex(),
-            path = %task.path.display(),
-            source_revision = ?source_revision,
-            "thumbnail request skipped by failure cache"
-        );
-        return (WorkerMsg::FailedPermanent(id.clone()), None);
-    }
-
-    if is_folder_book {
-        if let Some(page_map_cache) =
-            page_map_cache.filter(|_| !page_map_cached && !page_map_failed)
-        {
-            return attach_page_map_cache_hit(
-                process_folder_book_artifacts(
-                    task,
-                    shared,
-                    generation,
-                    task_generation,
-                    origin.is_visible(),
-                    Arc::clone(page_map_cache),
-                ),
-                page_map_cache_hit,
-            );
-        }
-        return attach_page_map_cache_hit(
-            process_folder_thumbnail_only(
-                task,
-                shared,
-                generation,
-                task_generation,
-                origin.is_visible(),
-            ),
-            page_map_cache_hit,
-        );
-    }
-
-    if is_zip_like {
-        if let Some(page_map_cache) =
-            page_map_cache.filter(|_| !page_map_cached && !page_map_failed)
-        {
-            return attach_page_map_cache_hit(
-                process_zip_book_artifacts(
-                    task,
-                    shared,
-                    generation,
-                    task_generation,
-                    origin.is_visible(),
-                    Arc::clone(page_map_cache),
-                ),
-                page_map_cache_hit,
-            );
-        }
-        return attach_page_map_cache_hit(
-            process_zip_thumbnail_only(
-                task,
-                shared,
-                generation,
-                task_generation,
-                origin.is_visible(),
-            ),
-            page_map_cache_hit,
-        );
-    }
-
-    if is_epub {
-        if let Some(page_map_cache) =
-            page_map_cache.filter(|_| !page_map_cached && !page_map_failed)
-        {
-            return attach_page_map_cache_hit(
-                process_epub_book_artifacts(
-                    task,
-                    shared,
-                    generation,
-                    task_generation,
-                    origin.is_visible(),
-                    Arc::clone(page_map_cache),
-                ),
-                page_map_cache_hit,
-            );
-        }
-        return attach_page_map_cache_hit(
-            process_epub_thumbnail_only(
-                task,
-                shared,
-                generation,
-                task_generation,
-                origin.is_visible(),
-            ),
-            page_map_cache_hit,
-        );
-    }
-
-    let resized = if matches!(source_kind, BookSourceKind::Rar) {
-        let decoded = open_book_reader_for_thumb_worker(&task.path).and_then(|reader| {
-            decode_book_cover_thumbnail(
-                reader.as_ref(),
-                task.cover_setting,
-                task.target_width as u32,
-            )
-        });
-        match decoded {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                let msg = failed_thumb_msg(id.clone(), &task.path, &e);
-                if matches!(msg, WorkerMsg::FailedPermanent(_)) {
-                    tracing::info!(path = %task.path.display(), "rar cover thumbnail: {e:#}");
-                } else {
-                    tracing::warn!(path = %task.path.display(), "rar cover thumbnail: {e:#}");
-                }
-                return (msg, None);
-            }
-        }
-    } else {
-        let raw = match read_thumb_source_bytes(&task.path) {
-            Ok(raw) => raw,
-            Err(e) => {
-                let msg = failed_thumb_msg(id.clone(), &task.path, &e);
-                if matches!(msg, WorkerMsg::FailedPermanent(_)) {
-                    tracing::info!(path = %task.path.display(), "thumb source read: {e:#}");
-                } else {
-                    tracing::warn!(path = %task.path.display(), "thumb source read: {e:#}");
-                }
-                return (msg, None);
-            }
-        };
-
-        if raw.len() > MAX_THUMB_RAW_BYTES {
-            tracing::info!(
-                path    = %task.path.display(),
-                raw_mb  = raw.len() / 1_048_576,
-                "thumbnail raw image too large, skipping"
-            );
-            return (WorkerMsg::Failed(id.clone()), None);
-        }
-
-        let decoded =
-            match img::decode_for_thumb(&raw, ImageFormatHint::Unknown, task.target_width as u32) {
-                Ok(d) => d,
-                Err(e) => {
-                    let msg = failed_thumb_msg_for_image_decode(id.clone(), &raw, &e);
-                    if matches!(msg, WorkerMsg::FailedPermanent(_)) {
-                        tracing::info!(path = %task.path.display(), "decode: {e:#}");
-                    } else {
-                        tracing::warn!(path = %task.path.display(), "decode: {e:#}");
-                    }
-                    return (msg, None);
-                }
-            };
-
-        match img::resize_to_width(decoded, task.target_width as u32) {
-            Ok(resized) => resized,
-            Err(e) => {
-                let msg = failed_thumb_msg(id.clone(), &task.path, &e);
-                if matches!(msg, WorkerMsg::FailedPermanent(_)) {
-                    tracing::info!(path = %task.path.display(), "resize: {e:#}");
-                } else {
-                    tracing::warn!(path = %task.path.display(), "resize: {e:#}");
-                }
-                return (msg, None);
-            }
-        }
-    };
-    let webp = img::encode_webp(&resized).ok();
-
-    if generation.load(Ordering::Relaxed) != task_generation {
-        return (WorkerMsg::Stale(id.clone()), None);
-    }
-    if !thumb_task_file_snapshot_matches(&task) {
-        return (WorkerMsg::Stale(id.clone()), None);
-    }
-
-    // decode/resize 完了後は UI を先に返し、WebP 保存は DeferredCache に分離する。
-    let msg = store_and_ready(resized, task.clone(), shared, origin.is_visible(), true);
-    let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
-    let deferred = DeferredCache {
-        generation: Arc::clone(generation),
-        artifact_generation: Arc::clone(&shared.artifact_generation),
-        book_artifact_generations: Arc::clone(&shared.book_artifact_generations),
-        artifact_gate: Arc::clone(&shared.artifact_gate),
-        page_map_coordinator: Arc::clone(&shared.page_map_coordinator),
-        task_generation,
-        task_artifact_generation,
-        task_book_artifact_generation: task.book_artifact_generation,
-        disk_cache: Arc::clone(&shared.disk_cache),
-        id: task.book_id.clone(),
-        source_path: Arc::clone(&task.path),
-        file_size: task.expected_size,
-        modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
-        page_map: if !page_map_cached && !page_map_failed {
-            page_map_cache.and_then(|cache| {
-                let request = build_page_map_complete_request(
-                    &task,
-                    &source_revision,
-                    shared,
-                    task_generation,
-                    Arc::clone(cache),
-                );
-                if shared
-                    .page_map_coordinator
-                    .reserve_page_map_complete_request(&request)
-                {
-                    Some(DeferredPageMap::Complete { request })
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        },
-    };
-    attach_page_map_cache_hit((msg, Some(deferred)), page_map_cache_hit)
-}
+#[path = "thumb_worker/background_scheduler.rs"]
+mod background_scheduler;
+use background_scheduler::background_scheduler_loop;
+#[path = "thumb_worker/preview_worker.rs"]
+mod preview_worker;
+use preview_worker::preview_worker;
+#[path = "thumb_worker/video_worker.rs"]
+mod video_worker;
+use video_worker::video_worker_loop;
+#[path = "thumb_worker/process_thumb.rs"]
+mod process_thumb;
 
 fn page_map_cache_miss_deferred(
     task: &ThumbTask,
@@ -5416,6 +4299,7 @@ fn page_map_cache_miss_deferred(
         file_size: task.expected_size,
         modified: task.expected_modified,
         thumb: None,
+        is_video_thumbnail: false,
         page_map: Some(DeferredPageMap::Complete { request }),
     })
 }
@@ -5426,7 +4310,12 @@ fn page_map_cache_miss_deferred_for_task(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
 ) -> Option<DeferredCache> {
-    if !thumb_task_file_snapshot_matches(task) {
+    let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
+    if task_generation != generation.load(Ordering::Relaxed)
+        || task_artifact_generation != shared.artifact_generation.load(Ordering::Relaxed)
+        || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+        || !thumb_task_file_snapshot_matches(task)
+    {
         return None;
     }
 
@@ -5443,7 +4332,7 @@ fn page_map_cache_miss_deferred_for_task(
     let source_revision =
         SourceRevision::from_file_state(task.expected_size, task.expected_modified);
     if page_map_cache
-        .get_page_map_for_revision(&task.book_id, &source_revision)
+        .get_page_count_for_revision(&task.book_id, &source_revision)
         .is_some()
     {
         return None;
@@ -5454,10 +4343,20 @@ fn page_map_cache_miss_deferred_for_task(
         return None;
     }
 
+    if task_generation != generation.load(Ordering::Relaxed)
+        || task_artifact_generation != shared.artifact_generation.load(Ordering::Relaxed)
+        || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+        || !thumb_task_file_snapshot_matches(task)
+    {
+        return None;
+    }
+
     shared.schedule_artifact_prune(
         &task.book_id,
         Arc::clone(&task.path),
         source_revision.clone(),
+        task_artifact_generation,
+        task.book_artifact_generation,
     );
     page_map_cache_miss_deferred(
         task,
@@ -5496,6 +4395,7 @@ fn process_zip_thumbnail_only(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    _origin: RequestOrigin,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let book_id = task.book_id.clone();
     let zip_scan_started = Instant::now();
@@ -5556,7 +4456,8 @@ fn process_zip_thumbnail_only(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map: None,
     };
     let book_id_hex = book_id.0.to_hex();
@@ -5573,6 +4474,8 @@ fn process_zip_thumbnail_only(
 fn build_epub_thumbnail_lane(
     reader: &EpubImageReader,
     task: &ThumbTask,
+    _task_generation: u64,
+    _origin: RequestOrigin,
 ) -> anyhow::Result<EpubThumbnailLaneResult> {
     let started = Instant::now();
     let decoded =
@@ -5590,6 +4493,7 @@ fn process_epub_thumbnail_only(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    _origin: RequestOrigin,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let book_id = task.book_id.clone();
     let raw = match read_thumb_source_bytes(&task.path) {
@@ -5649,7 +4553,8 @@ fn process_epub_thumbnail_only(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map: None,
     };
     (msg, Some(deferred))
@@ -5661,6 +4566,7 @@ fn process_epub_book_artifacts(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    origin: RequestOrigin,
     page_map_cache: Arc<PageMapDiskCache>,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let id = task.book_id.clone();
@@ -5682,7 +4588,8 @@ fn process_epub_book_artifacts(
     let page_count = reader.page_count();
 
     let (thumb_result, page_map_result) = thread::scope(|scope| {
-        let thumb_handle = scope.spawn(|| build_epub_thumbnail_lane(&reader, &task));
+        let thumb_handle =
+            scope.spawn(|| build_epub_thumbnail_lane(&reader, &task, task_generation, origin));
         let page_map_handle = scope
             .spawn(|| build_book_page_map_fast_from_epub_reader(&reader, source_revision.clone()));
 
@@ -5781,7 +4688,8 @@ fn process_epub_book_artifacts(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map,
     };
     (msg, Some(deferred))
@@ -5790,6 +4698,8 @@ fn process_epub_book_artifacts(
 fn build_zip_thumbnail_lane(
     reader: &crate::infra::archive::zip::ZipReader,
     task: &ThumbTask,
+    _task_generation: u64,
+    _origin: RequestOrigin,
 ) -> anyhow::Result<ZipThumbnailLaneResult> {
     let started = Instant::now();
     let page0_info = reader
@@ -5814,6 +4724,7 @@ fn process_zip_book_artifacts(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    origin: RequestOrigin,
     page_map_cache: Arc<PageMapDiskCache>,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let id = task.book_id.clone();
@@ -5837,7 +4748,8 @@ fn process_zip_book_artifacts(
     let zip_scan_ms = zip_scan_started.elapsed();
 
     let (thumb_result, page_map_result) = thread::scope(|scope| {
-        let thumb_handle = scope.spawn(|| build_zip_thumbnail_lane(&reader, &task));
+        let thumb_handle =
+            scope.spawn(|| build_zip_thumbnail_lane(&reader, &task, task_generation, origin));
         let page_map_handle = scope.spawn(|| build_zip_page_map_fast_lanes(&reader));
 
         let thumb_result = match thumb_handle.join() {
@@ -5969,7 +4881,8 @@ fn process_zip_book_artifacts(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map,
     };
     (msg, Some(deferred))
@@ -5978,6 +4891,8 @@ fn process_zip_book_artifacts(
 fn build_folder_thumbnail_lane(
     reader: &FolderImageReader,
     task: &ThumbTask,
+    _task_generation: u64,
+    _origin: RequestOrigin,
 ) -> anyhow::Result<FolderThumbnailLaneResult> {
     let started = Instant::now();
     let Some(_page0_info) = reader.page_map_image_entry_infos().next() else {
@@ -5998,6 +4913,7 @@ fn process_folder_thumbnail_only(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    _origin: RequestOrigin,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let book_id = task.book_id.clone();
     let raw = match read_thumb_source_bytes(&task.path) {
@@ -6073,7 +4989,8 @@ fn process_folder_thumbnail_only(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map: None,
     };
     (msg, Some(deferred))
@@ -6085,6 +5002,7 @@ fn process_folder_book_artifacts(
     generation: &Arc<AtomicU64>,
     task_generation: u64,
     cache_in_memory: bool,
+    origin: RequestOrigin,
     page_map_cache: Arc<PageMapDiskCache>,
 ) -> (WorkerMsg, Option<DeferredCache>) {
     let id = task.book_id.clone();
@@ -6105,7 +5023,8 @@ fn process_folder_book_artifacts(
     };
 
     let (thumb_result, page_map_result) = thread::scope(|scope| {
-        let thumb_handle = scope.spawn(|| build_folder_thumbnail_lane(&reader, &task));
+        let thumb_handle =
+            scope.spawn(|| build_folder_thumbnail_lane(&reader, &task, task_generation, origin));
         let page_map_handle = scope.spawn(|| build_folder_page_map_fast_lanes(&reader));
 
         let thumb_result = match thumb_handle.join() {
@@ -6224,7 +5143,8 @@ fn process_folder_book_artifacts(
         source_path: Arc::clone(&task.path),
         file_size: task.expected_size,
         modified: task.expected_modified,
-        thumb: webp.map(|webp| DeferredThumbWrite { webp }),
+        thumb: webp.map(DeferredThumbWrite::new),
+        is_video_thumbnail: false,
         page_map,
     };
     (msg, Some(deferred))
@@ -6258,12 +5178,14 @@ fn store_and_ready(
     cache_in_memory: bool,
     generated: bool,
 ) -> WorkerMsg {
-    let pixels: Arc<[u8]> = decoded.pixels.into();
+    let pixels = Arc::new(decoded.pixels);
     let (w, h) = (decoded.width as u16, decoded.height as u16);
 
     if cache_in_memory {
         let _gate = shared.artifact_gate.read();
-        if shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation) {
+        if shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+            && shared.is_thumbnail_current(&task.book_id, task.thumbnail_generation)
+        {
             shared.mem_cache.put(
                 task.book_id.clone(),
                 task.target_width,
@@ -6279,6 +5201,7 @@ fn store_and_ready(
     WorkerMsg::Ready(ReadyThumb {
         book_id: task.book_id,
         book_artifact_generation: task.book_artifact_generation,
+        thumbnail_generation: task.thumbnail_generation,
         pixels,
         width: w,
         height: h,
@@ -6289,10 +5212,11 @@ fn store_and_ready(
 }
 
 fn ready_from_decoded(decoded: img::DecodedImage, task: VideoThumbTask) -> ReadyThumb {
-    let pixels: Arc<[u8]> = decoded.pixels.into();
+    let pixels = Arc::new(decoded.pixels);
     ReadyThumb {
         book_id: task.book_id,
         book_artifact_generation: task.book_artifact_generation,
+        thumbnail_generation: 0,
         pixels,
         width: decoded.width as u16,
         height: decoded.height as u16,

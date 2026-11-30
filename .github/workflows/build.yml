@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@1.100.1
       - name: Cache Cargo registry/git
         id: cargo-cache
         uses: actions/cache@v4

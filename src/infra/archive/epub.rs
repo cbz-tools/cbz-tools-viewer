@@ -179,7 +179,7 @@ pub(crate) fn build_book_page_map_fast_from_epub_reader(
             return EpubPageMapFastOutcome::RequiresComplete;
         };
         let format_hint = match format_hint {
-            PageFormat::Jpeg | PageFormat::Png => format_hint,
+            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP => format_hint,
             _ => return EpubPageMapFastOutcome::RequiresComplete,
         };
         let raw = match reader.read_page_n(page.page_index) {

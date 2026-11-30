@@ -1,16 +1,85 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::app_settings::{
-    AppSettings, ExternalTool, ExternalToolShortcut, LIBRARY_HUD_FONT_LEVEL_MAX,
-    LIBRARY_HUD_FONT_LEVEL_MIN, LIBRARY_WHEEL_SPEED_MAX, LIBRARY_WHEEL_SPEED_MIN,
-    LibraryCardSelectionStyle, LibraryHudMode, LibraryHudStyle, ReadingDirection, UiLanguage,
-    ViewerOpenMode, ViewerQuality, WebSearchBrowser, WebSearchOpenMode,
+    AppSettings, EXTERNAL_TOOLS_MAX, ExternalTool, ExternalToolShortcut,
+    LIBRARY_HUD_FONT_LEVEL_MAX, LIBRARY_HUD_FONT_LEVEL_MIN, LIBRARY_WHEEL_SPEED_MAX,
+    LIBRARY_WHEEL_SPEED_MIN, LibraryCardSelectionStyle, LibraryHudMode, LibraryHudStyle,
+    ReadingDirection, SUPPORTED_THEME_NAMES, UiLanguage, ViewerOpenMode, ViewerQuality,
+    WEB_SEARCHES_MAX, WebSearchBrowser, WebSearchOpenMode,
 };
 use crate::domain::performance::{
     PERFORMANCE_CACHE_MIN_MIB, SPAD_RAM_RATIO_MAX_PERCENT, SPAD_RAM_RATIO_MIN_PERCENT,
 };
 
-const APP_SETTINGS_SCHEMA_VERSION: u16 = 1;
+const APP_SETTINGS_SCHEMA_VERSION: u16 = 2;
+
+const APP_SETTINGS_FIELDS: &[&str] = &[
+    "schema_version",
+    "theme_name",
+    "thumb_display_w",
+    "ui_language",
+    "viewer_quality",
+    "viewer_l1_vram_cache_max_mb",
+    "viewer_rgba_cache_max_mb",
+    "viewer_background_worker_count",
+    "viewer_danger_zone_enabled",
+    "viewer_spad_ram_ratio_percent",
+    "viewer_open_mode",
+    "reading_direction",
+    "library_hud_mode",
+    "library_hud_style",
+    "library_card_selection_style",
+    "library_wheel_speed",
+    "library_hud_font_level",
+    "folder_book_open_as_viewer",
+    "resume_from_last_reading_position",
+    "viewer_show_operation_help",
+    "open_rebuilt_cbz_in_new_viewer",
+    "external_tools",
+    "web_search_browser",
+    "web_search_open_mode",
+    "web_searches",
+];
+
+const EXTERNAL_TOOL_FIELDS: &[&str] = &["name", "executable", "args", "shortcut", "background"];
+const WEB_SEARCH_FIELDS: &[&str] = &["display", "link"];
+
+#[derive(Debug, Default)]
+pub(crate) struct SettingsDecodeDiagnostics {
+    pub(crate) unknown_fields: usize,
+    pub(crate) invalid_fields: Vec<&'static str>,
+    pub(crate) unknown_external_tool_fields: usize,
+    pub(crate) invalid_external_tool_entries: usize,
+    pub(crate) discarded_external_tool_entries: usize,
+    pub(crate) unknown_web_search_fields: usize,
+    pub(crate) invalid_web_search_entries: usize,
+    pub(crate) discarded_web_search_entries: usize,
+}
+
+impl SettingsDecodeDiagnostics {
+    pub(crate) fn has_issues(&self) -> bool {
+        self.unknown_fields > 0
+            || !self.invalid_fields.is_empty()
+            || self.unknown_external_tool_fields > 0
+            || self.invalid_external_tool_entries > 0
+            || self.discarded_external_tool_entries > 0
+            || self.unknown_web_search_fields > 0
+            || self.invalid_web_search_entries > 0
+            || self.discarded_web_search_entries > 0
+    }
+}
+
+pub(crate) struct DecodedAppSettings {
+    pub(crate) settings: Option<AppSettings>,
+    pub(crate) diagnostics: SettingsDecodeDiagnostics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsJsonClassification {
+    Supported,
+    SupportedWithDiscardedData,
+    RequiresExplicitRecovery,
+}
 
 pub(super) mod ui_language_serde {
     use super::UiLanguage;
@@ -491,9 +560,37 @@ where
 pub(crate) fn decode_settings_json(
     text: &str,
     defaults: AppSettings,
-) -> Result<Option<AppSettings>, serde_json::Error> {
-    serde_json::from_str::<serde_json::Value>(text)
-        .map(|value| load_app_settings_from_value(value, defaults))
+) -> Result<DecodedAppSettings, serde_json::Error> {
+    let value = serde_json::from_str::<serde_json::Value>(text)?;
+    if !settings_root_is_supported(&value) {
+        return Ok(DecodedAppSettings {
+            settings: None,
+            diagnostics: SettingsDecodeDiagnostics::default(),
+        });
+    }
+
+    let diagnostics = settings_decode_diagnostics(&value);
+    let settings = load_app_settings_from_value(value, defaults);
+    Ok(DecodedAppSettings {
+        settings,
+        diagnostics,
+    })
+}
+
+/// Classify supported JSON as clean, lossy on save, or requiring explicit recovery.
+pub(crate) fn classify_settings_json(
+    text: &str,
+) -> Result<SettingsJsonClassification, serde_json::Error> {
+    let value = serde_json::from_str::<serde_json::Value>(text)?;
+    if !settings_root_is_supported(&value) {
+        return Ok(SettingsJsonClassification::RequiresExplicitRecovery);
+    }
+
+    Ok(if settings_decode_diagnostics(&value).has_issues() {
+        SettingsJsonClassification::SupportedWithDiscardedData
+    } else {
+        SettingsJsonClassification::Supported
+    })
 }
 
 pub(crate) fn encode_settings_json(settings: AppSettings) -> Result<String, serde_json::Error> {
@@ -510,8 +607,12 @@ fn load_app_settings_from_value(
 ) -> Option<AppSettings> {
     let obj = value.as_object()?;
     let schema_version = obj.get("schema_version")?.as_u64()?;
-    if schema_version != APP_SETTINGS_SCHEMA_VERSION as u64 {
+    if !matches!(schema_version, 1 | 2) {
         return None;
+    }
+
+    if let Some(theme_name) = obj.get("theme_name").and_then(serde_json::Value::as_str) {
+        settings.theme_name = theme_name.to_owned();
     }
 
     if let Some(value) = obj.get("thumb_display_w").and_then(parse_u16) {
@@ -541,7 +642,10 @@ fn load_app_settings_from_value(
     {
         settings.viewer_danger_zone_enabled = value;
     }
-    if let Some(value) = obj.get("viewer_spad_ram_ratio_percent").and_then(parse_u8) {
+    if let Some(value) = obj
+        .get("viewer_spad_ram_ratio_percent")
+        .and_then(parse_spad_ram_ratio_percent)
+    {
         settings.viewer_spad_ram_ratio_percent = value;
     }
     if let Some(value) = obj.get("viewer_open_mode").and_then(parse_viewer_open_mode) {
@@ -587,6 +691,12 @@ fn load_app_settings_from_value(
         settings.resume_from_last_reading_position = value;
     }
     if let Some(value) = obj
+        .get("viewer_show_operation_help")
+        .and_then(serde_json::Value::as_bool)
+    {
+        settings.viewer_show_operation_help = value;
+    }
+    if let Some(value) = obj
         .get("open_rebuilt_cbz_in_new_viewer")
         .and_then(serde_json::Value::as_bool)
     {
@@ -619,12 +729,155 @@ fn load_app_settings_from_value(
     Some(settings)
 }
 
+fn settings_root_is_supported(value: &serde_json::Value) -> bool {
+    value
+        .as_object()
+        .and_then(|object| object.get("schema_version"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| matches!(version, 1 | 2))
+}
+
+fn settings_field_is_valid(key: &str, value: &serde_json::Value) -> bool {
+    match key {
+        "theme_name" => value
+            .as_str()
+            .is_some_and(|name| SUPPORTED_THEME_NAMES.contains(&name)),
+        "thumb_display_w"
+        | "viewer_l1_vram_cache_max_mb"
+        | "viewer_rgba_cache_max_mb"
+        | "viewer_background_worker_count"
+        | "viewer_spad_ram_ratio_percent"
+        | "library_wheel_speed"
+        | "library_hud_font_level" => is_u16(value),
+        "ui_language" => parse_ui_language(value).is_some(),
+        "viewer_quality" => parse_viewer_quality(value).is_some(),
+        "viewer_danger_zone_enabled"
+        | "folder_book_open_as_viewer"
+        | "resume_from_last_reading_position"
+        | "viewer_show_operation_help"
+        | "open_rebuilt_cbz_in_new_viewer" => value.is_boolean(),
+        "viewer_open_mode" => parse_viewer_open_mode(value).is_some(),
+        "reading_direction" => parse_reading_direction(value).is_some(),
+        "library_hud_mode" => parse_library_hud_mode(value).is_some(),
+        "library_hud_style" => parse_library_hud_style(value).is_some(),
+        "library_card_selection_style" => parse_library_card_selection_style(value).is_some(),
+        "external_tools" => value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                json_object_has_only_fields(item, EXTERNAL_TOOL_FIELDS)
+                    && serde_json::from_value::<ExternalTool>(item.clone()).is_ok()
+            })
+        }),
+        "web_search_browser" => parse_web_search_browser(value).is_some(),
+        "web_search_open_mode" => parse_web_search_open_mode(value).is_some(),
+        "web_searches" => value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                json_object_has_only_fields(item, WEB_SEARCH_FIELDS)
+                    && serde_json::from_value::<crate::domain::app_settings::WebSearchEntry>(
+                        item.clone(),
+                    )
+                    .is_ok()
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn settings_decode_diagnostics(value: &serde_json::Value) -> SettingsDecodeDiagnostics {
+    let mut diagnostics = SettingsDecodeDiagnostics::default();
+    let Some(object) = value.as_object() else {
+        return diagnostics;
+    };
+
+    for (key, field_value) in object {
+        if !APP_SETTINGS_FIELDS.contains(&key.as_str()) {
+            diagnostics.unknown_fields += 1;
+            continue;
+        }
+        if key == "schema_version" {
+            continue;
+        }
+
+        match key.as_str() {
+            "external_tools" => {
+                let Some(items) = field_value.as_array() else {
+                    diagnostics.invalid_fields.push("external_tools");
+                    continue;
+                };
+                let mut seen_shortcuts = std::collections::HashSet::new();
+                let mut retained_entries = 0;
+                for item in items {
+                    if let Some(item_object) = item.as_object() {
+                        diagnostics.unknown_external_tool_fields += item_object
+                            .keys()
+                            .filter(|key| !EXTERNAL_TOOL_FIELDS.contains(&key.as_str()))
+                            .count();
+                    }
+                    match serde_json::from_value::<ExternalTool>(item.clone()) {
+                        Ok(tool)
+                            if seen_shortcuts.insert(tool.shortcut)
+                                && retained_entries < EXTERNAL_TOOLS_MAX =>
+                        {
+                            retained_entries += 1;
+                        }
+                        Ok(_) => diagnostics.discarded_external_tool_entries += 1,
+                        Err(_) => diagnostics.invalid_external_tool_entries += 1,
+                    }
+                }
+            }
+            "web_searches" => {
+                let Some(items) = field_value.as_array() else {
+                    diagnostics.invalid_fields.push("web_searches");
+                    continue;
+                };
+                let mut valid_entries = 0;
+                for item in items {
+                    if let Some(item_object) = item.as_object() {
+                        diagnostics.unknown_web_search_fields += item_object
+                            .keys()
+                            .filter(|key| !WEB_SEARCH_FIELDS.contains(&key.as_str()))
+                            .count();
+                    }
+                    match serde_json::from_value::<crate::domain::app_settings::WebSearchEntry>(
+                        item.clone(),
+                    ) {
+                        Ok(_) if valid_entries < WEB_SEARCHES_MAX => valid_entries += 1,
+                        Ok(_) => diagnostics.discarded_web_search_entries += 1,
+                        Err(_) => diagnostics.invalid_web_search_entries += 1,
+                    }
+                }
+            }
+            _ if !settings_field_is_valid(key, field_value) => {
+                if let Some(field) = APP_SETTINGS_FIELDS
+                    .iter()
+                    .copied()
+                    .find(|field| *field == key.as_str())
+                {
+                    diagnostics.invalid_fields.push(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    diagnostics
+}
+
+fn json_object_has_only_fields(value: &serde_json::Value, fields: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| fields.contains(&key.as_str())))
+}
+
+fn is_u16(value: &serde_json::Value) -> bool {
+    value.as_u64().is_some_and(|raw| u16::try_from(raw).is_ok())
+}
+
 fn parse_u16(value: &serde_json::Value) -> Option<u16> {
     value.as_u64().and_then(|raw| u16::try_from(raw).ok())
 }
 
-fn parse_u8(value: &serde_json::Value) -> Option<u8> {
-    value.as_u64().map(|raw| raw.min(u8::MAX as u64) as u8)
+fn parse_spad_ram_ratio_percent(value: &serde_json::Value) -> Option<u8> {
+    parse_u16(value).map(|raw| raw.min(u8::MAX as u16) as u8)
 }
 
 fn parse_ui_language(value: &serde_json::Value) -> Option<UiLanguage> {

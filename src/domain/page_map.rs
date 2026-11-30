@@ -185,106 +185,98 @@ impl BookPageMap {
         data: &[u8],
         expected_revision: &SourceRevision,
     ) -> Result<Option<Self>> {
-        if data.len() < PAGE_MAP_HEADER_LEN || &data[0..8] != PAGE_MAP_MAGIC {
-            return Ok(None);
-        }
-        if !expected_revision.is_persistable() {
-            return Ok(None);
-        }
-
-        let schema_version = u16::from_le_bytes(
-            data[8..10]
-                .try_into()
-                .expect("page map header length was validated"),
-        );
-        let flags = u16::from_le_bytes(
-            data[10..12]
-                .try_into()
-                .expect("page map header length was validated"),
-        );
-        let record_size = u32::from_le_bytes(
-            data[12..16]
-                .try_into()
-                .expect("page map header length was validated"),
-        ) as usize;
-        let page_count = u32::from_le_bytes(
-            data[16..20]
-                .try_into()
-                .expect("page map header length was validated"),
-        ) as usize;
-        let Some(source_revision) = SourceRevision::decode(
-            &data[PAGE_MAP_SOURCE_REVISION_OFFSET..PAGE_MAP_SOURCE_REVISION_END],
-        ) else {
+        let Some((source_revision, page_count)) = decode_cache_header(data, expected_revision)
+        else {
             return Ok(None);
         };
-        let reserved = &data[PAGE_MAP_SOURCE_REVISION_END..PAGE_MAP_HEADER_LEN];
-
-        if schema_version != PAGE_MAP_SCHEMA_VERSION
-            || flags != 0
-            || record_size != PAGE_MAP_RECORD_LEN
-        {
-            return Ok(None);
-        }
-        if page_count > PAGE_MAP_MAX_PAGE_COUNT {
-            return Ok(None);
-        }
-        if reserved.iter().any(|&b| b != 0) {
-            return Ok(None);
-        }
-        if !source_revision.is_persistable() {
-            return Ok(None);
-        }
-        if &source_revision != expected_revision {
-            return Ok(None);
-        }
-
-        let Some(page_bytes) = page_count.checked_mul(PAGE_MAP_RECORD_LEN) else {
-            return Ok(None);
-        };
-        let Some(total_len) = PAGE_MAP_HEADER_LEN.checked_add(page_bytes) else {
-            return Ok(None);
-        };
-        if data.len() != total_len {
-            return Ok(None);
-        }
-
         let mut pages = Vec::with_capacity(page_count);
-        let mut pos = PAGE_MAP_HEADER_LEN;
-        for _ in 0..page_count {
-            let width = u32::from_le_bytes(
-                data[pos..pos + 4]
-                    .try_into()
-                    .expect("record length was validated against page count"),
-            );
-            let height = u32::from_le_bytes(
-                data[pos + 4..pos + 8]
-                    .try_into()
-                    .expect("record length was validated against page count"),
-            );
-            let Some(format) = page_format_from_u8(data[pos + 8]) else {
+        for record in data[PAGE_MAP_HEADER_LEN..]
+            .as_chunks::<PAGE_MAP_RECORD_LEN>()
+            .0
+        {
+            let Some(page) = decode_cache_record(record) else {
                 return Ok(None);
             };
-            let record_flags = data[pos + 9];
-            let record_reserved = &data[pos + 10..pos + PAGE_MAP_RECORD_LEN];
-            if record_flags != 0 || record_reserved.iter().any(|&b| b != 0) {
-                return Ok(None);
-            }
-            if width == 0 || height == 0 {
-                return Ok(None);
-            }
-            pages.push(PageDescriptor {
-                format,
-                width,
-                height,
-            });
-            pos += PAGE_MAP_RECORD_LEN;
+            pages.push(page);
         }
-
         Ok(Some(Self {
             revision: source_revision,
             pages,
         }))
     }
+
+    pub(crate) fn decode_cache_page_count(
+        data: &[u8],
+        expected_revision: &SourceRevision,
+    ) -> Option<usize> {
+        let (_, page_count) = decode_cache_header(data, expected_revision)?;
+        for record in data[PAGE_MAP_HEADER_LEN..]
+            .as_chunks::<PAGE_MAP_RECORD_LEN>()
+            .0
+        {
+            decode_cache_record(record)?;
+        }
+        Some(page_count)
+    }
+}
+
+fn decode_cache_header(
+    data: &[u8],
+    expected_revision: &SourceRevision,
+) -> Option<(SourceRevision, usize)> {
+    if data.len() < PAGE_MAP_HEADER_LEN || &data[0..8] != PAGE_MAP_MAGIC {
+        return None;
+    }
+    if !expected_revision.is_persistable() {
+        return None;
+    }
+
+    let schema_version = u16::from_le_bytes(data[8..10].try_into().ok()?);
+    let flags = u16::from_le_bytes(data[10..12].try_into().ok()?);
+    let record_size = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+    let page_count = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+    let source_revision = SourceRevision::decode(
+        &data[PAGE_MAP_SOURCE_REVISION_OFFSET..PAGE_MAP_SOURCE_REVISION_END],
+    )?;
+    let reserved = &data[PAGE_MAP_SOURCE_REVISION_END..PAGE_MAP_HEADER_LEN];
+
+    if schema_version != PAGE_MAP_SCHEMA_VERSION
+        || flags != 0
+        || record_size != PAGE_MAP_RECORD_LEN
+        || page_count > PAGE_MAP_MAX_PAGE_COUNT
+        || reserved.iter().any(|&byte| byte != 0)
+        || !source_revision.is_persistable()
+        || &source_revision != expected_revision
+    {
+        return None;
+    }
+
+    let page_bytes = page_count.checked_mul(PAGE_MAP_RECORD_LEN)?;
+    let total_len = PAGE_MAP_HEADER_LEN.checked_add(page_bytes)?;
+    (data.len() == total_len).then_some((source_revision, page_count))
+}
+
+fn decode_cache_record(record: &[u8]) -> Option<PageDescriptor> {
+    if record.len() != PAGE_MAP_RECORD_LEN {
+        return None;
+    }
+    let width = u32::from_le_bytes(record[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(record[4..8].try_into().ok()?);
+    let format = page_format_from_u8(record[8])?;
+    let record_flags = record[9];
+    let record_reserved = &record[10..PAGE_MAP_RECORD_LEN];
+    if record_flags != 0
+        || record_reserved.iter().any(|&byte| byte != 0)
+        || width == 0
+        || height == 0
+    {
+        return None;
+    }
+    Some(PageDescriptor {
+        format,
+        width,
+        height,
+    })
 }
 
 fn page_format_to_u8(format: PageFormat) -> u8 {

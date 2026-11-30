@@ -18,6 +18,10 @@ impl BookId {
     }
 }
 
+pub(crate) fn is_requested_book_current(current_path: &Path, book_id: &BookId) -> bool {
+    BookId::from_path(current_path) == *book_id
+}
+
 impl Serialize for BookId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

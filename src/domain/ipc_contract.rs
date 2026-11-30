@@ -41,6 +41,13 @@ pub enum ViewerToLibrary {
     RequestPrevBook {
         request_id: u64,
     },
+    BookNavigationLanded {
+        request_id: u64,
+        target_request_id: u64,
+        open_attempt_id: u64,
+        generation: u64,
+        path: PathBuf,
+    },
     DeleteAndNext {
         request_id: u64,
         book_id: BookId,

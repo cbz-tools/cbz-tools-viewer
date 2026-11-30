@@ -2,6 +2,19 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.0] - 2026-11-30
+
+### Changed
+
+- Migrated the UI framework from egui to GPUI.
+- Refreshed the Library, Viewer, and Settings interfaces and added eight selectable color themes.
+- Updated Library grid interactions to follow Excel-style selection and navigation.
+
+### Fixed
+
+- Prevented application shortcuts from triggering while the application window is inactive.
+- Improved alignment and visual consistency across the interface.
+
 ## [0.5.17] - 2026-11-16
 
 ### Fixed

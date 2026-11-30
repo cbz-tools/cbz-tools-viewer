@@ -105,3 +105,63 @@ pub fn move_target_path(
     let target_idx = move_target_index(paths.len(), idx, direction, wrap_next)?;
     paths.get(target_idx).cloned()
 }
+
+pub fn available_navigation_target_path(
+    books: &[PathBuf],
+    current_path: &Path,
+    direction: NavDirection,
+) -> Option<PathBuf> {
+    let current_index = books.iter().position(|path| {
+        crate::util::path_eq::paths_equivalent_for_selection(path.as_path(), current_path)
+    })?;
+    match direction {
+        NavDirection::Next => {
+            available_navigation_path_after(books, current_index.saturating_add(1))
+        }
+        NavDirection::Previous => available_navigation_path_before(books, current_index),
+    }
+}
+
+pub fn available_adjacent_paths(
+    books: &[PathBuf],
+    current_path: &Path,
+    current_present: bool,
+    anchor_index: usize,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let insertion_index = if current_present {
+        let Some(current_index) = books.iter().position(|path| {
+            crate::util::path_eq::paths_equivalent_for_selection(path.as_path(), current_path)
+        }) else {
+            return (None, None);
+        };
+        current_index
+    } else {
+        anchor_index.min(books.len())
+    };
+    (
+        available_navigation_path_before(books, insertion_index),
+        available_navigation_path_after(
+            books,
+            if current_present {
+                insertion_index.saturating_add(1)
+            } else {
+                insertion_index
+            },
+        ),
+    )
+}
+
+fn available_navigation_path_before(books: &[PathBuf], end_index: usize) -> Option<PathBuf> {
+    books[..end_index.min(books.len())]
+        .iter()
+        .rev()
+        .find(|path| path.exists())
+        .cloned()
+}
+
+fn available_navigation_path_after(books: &[PathBuf], start_index: usize) -> Option<PathBuf> {
+    books[start_index.min(books.len())..]
+        .iter()
+        .find(|path| path.exists())
+        .cloned()
+}

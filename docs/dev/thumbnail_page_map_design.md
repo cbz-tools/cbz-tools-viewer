@@ -157,6 +157,36 @@ hit-test のindex契約は変更しない。描画・hover・click・double clic
 Preview・drag/drop は従来どおり同じcell Rectを使用する。`scroll_selected_into_view` 側の列数も
 同じ共通列数算出を使用し、Ctrl+Wheel後の次frameで列数と横余白を再計算する。
 
+### Library thumbnail one-page prefetch
+
+Library thumbnail demand takes its confirmed row range directly from the
+`v_virtual_list_with_measure()` render callback. It does not derive another
+visible range from the scroll offset. The prefetch window expands that confirmed
+range by one PageUp/PageDown step above and below. The step is
+`max(1, floor(viewport_height / grid_row_pitch))` rows, matching the existing
+PageUp/PageDown movement; the expanded row range is clamped to the current row
+count and then mapped through the current column count.
+
+Unprepared thumbnails in the confirmed range enter the visible display queue.
+Thumbnails in the added rows enter a separate prefetch queue. The worker always
+dequeues visible tasks first, promotes a matching pending prefetch task when it
+becomes visible, and deduplicates both queues by the existing task key. The
+background scheduler excludes both demand sets so it cannot race a requested
+thumbnail with a second decode. VirtualList rendering and row measurement are
+unchanged.
+
+The thumbnail keep plan uses the same expanded item range. Ready images in the
+confirmed range are protected first. The one-page prefetch rows are admitted
+next, alternating the nearest upper and lower candidates within the existing
+256 MiB budget; other cached images are considered only after those candidates.
+If visible images alone exceed the budget, they remain protected and the
+prefetch portion is reduced.
+
+This demand path covers entries with a `thumb_id` (archives, folder books, and
+image files). `VideoFile` thumbnails retain their existing separate video worker
+path. The existing result ownership, stale/revision checks, notification-driven
+delivery, and 48-thumbnail / 2,048-message batch limits are unchanged.
+
 VideoFile の通常サムネイルは代表フレーム 5% の1枚を維持する。Library の Hover Preview は
 runtime-only の表示補助であり、Thumbnail、Page Map、artifact、failure-cache のいずれの
 成果物・製品機能にも含めない。
@@ -168,11 +198,30 @@ filename HUD card 相当の仮想領域は HUD ON/OFF で同じ位置・高さ�
 有効にする。初回 hover のみ300ms delayを適用し、active後のAuto/Scrub切替は同じ
 VideoPreview session 内で即時に行う。
 
-Auto と Scrub は同じ runtime-only Preview worker、保持中の VideoDecoder、replaceable
-mailbox、single-in-flight、stale/revision、repaint 経路を共有する。Scrub 中は最新の X
+Auto と Scrub は同じ runtime-only Preview worker、保持中の `ff-sys` RAII ベースの
+`VideoFrameSource`、replaceable mailbox、single-in-flight、stale/revision、repaint 経路を共有する。
+Seek と Decode を分離し、採用フレームだけを BGRA 変換・縮小し、フレーム数・packet 数・経過時間の
+上限と Preview session の協調中断を適用する。各処理は decoded frame 10,000 枚（30 fps 換算で約5分半、通常の5～10秒 GOP を大きく上回る）、demux packet 20,000 個、経過時間15秒で打ち切る。長い GOP・フレームの出ない入力・遅いデコーダをそれぞれ別の軸で制限し、上限超過は恒久失敗へ送る。Scrub 中は最新の X
 scene だけを保持し、decode 中に queue/backlog を作らない。Scrub の失敗は通常 Video
 thumbnail の5%生成、Thumbnail Worker/cache/failure/artifact、Page Map、Global Goalへ
 流さない。
+
+Video Preview の結果は、scene failure の回復可能性と decoder session の終了を区別する。
+現行 session を保持できる一時 I/O 失敗は従来どおり次の scene / scrub を受け付ける。
+Open 失敗（I/O 一時失敗を含む）、確定的失敗、上限超過、Stale はその要求の session を終端し、
+UI は表示済み画像の有無にかかわらず in-flight と pending tick を解除して再装填を止める。
+同じカードへの一覧／保存ポインタ再照合もその失敗状態を解除せず、古い pointer から再armしない。
+Hover 終了後の次の有効な Hover は新規 session として開始する。通常サムネイルの failure-cache
+hit は decode を起動せず同期的に抑止結果を返し、UI の in-flight も同時に終了する。
+恒久失敗ログは理由を含み、上限超過では frame / packet 数と経過時間を記録する。
+
+Preview は Library Window が active、OS pointer-hover 中、visible の間だけ動作する。GPUI Windows
+0.3.14 の `WM_MOUSELEAVE` は Window の hover 状態を更新して再描画するが、要素向け離脱イベントは
+dispatch しないため、Library の描画時に Window の公開状態を同期し、窓外離脱・非アクティブ化・
+非表示（最小化を含む）で既存 Preview session、hover generation、pointer context をまとめて停止・
+無効化する。復帰時は現在の Window mouse position を grid に再判定し、保存済み pointer だけでは
+再armしない。古い hover delay・scene tick・Worker応答は既存 generation/session 検証と停止状態で
+無効化する。Animated、静止画 Scrub、動画 Preview は同じ停止経路を使い、監視タイマーは追加しない。
 
 Library Preview worker は VideoFile 専用ではなく、Video、Static Book、Animated WebP の
 runtime-only Preview を共通に扱う。Static Book は Page Map が利用可能な場合に filename
@@ -184,7 +233,7 @@ thumbnail body の Hover Auto Preview と filename HUD の time Scrub を使い�
 の表示補助であり、Preview 結果を Thumbnail、Disk Cache、Page Map の成果物へ保存・反映しない。
 
 Preview task の `target_width` は通常Thumbnailの固定保存幅500pxではなく、現在の
-`AppSettings::clamped_display_w()` を使用する。Library `show()` へ `preview_target_width` として渡し、
+`AppSettings::clamped_display_w()` を使用する。`LibraryWindow`がpreview taskへ`target_width`として渡し、
 Video Auto / Video Scrub / Animated WebP Auto / Animated WebP time Scrub / Static Book page Scrub の
 各runtime Previewで共通して現在表示幅へ追従する。
 
@@ -198,6 +247,28 @@ Video Auto / Video Scrub / Animated WebP Auto / Animated WebP time Scrub / Stati
 サムネイル表示サイズを変更した場合、以後のPreview要求は新しい表示幅をtargetにする。Previewは
 引き続きruntime-onlyであり、500pxの通常Thumbnail Disk Cacheを上書きせず、Preview結果の
 Disk Cache保存、cache version変更、Thumbnail artifactへの昇格は行わない。
+
+---
+
+## BGRA8とサムネイルWebP保存の境界
+
+Thumbnail / Video thumbnail / Previewの非圧縮画像は`DecodedImage`のBGRA8契約に従う。通常Thumbnailの保存幅は500px、`VideoFile` の代表フレームは5%とし、runtime-only Previewは表示幅に追従する。cacheはrevision / failure規則に従う。詳細な形式別デコード境界は [ImagePipeline.md](ImagePipeline.md) を参照する。
+
+ディスクへ保存するサムネイルはWebPの**圧縮バイト列**とする。`encode_webp()` は `libwebp_sys::WebPEncodeBGRA` を使い、BGRA8のbufferをRGBA専用APIへ渡さない。出力は対応する `WebPFree` で解放する。lossy quality 80、source revision、保存・再読込の色とcache互換性を維持する。
+
+disk cacheの互換性はWebP圧縮形式と保存条件に従い、RAM上の画素順に依存しない。Page Mapは画像画素の色順に依存しないメタデータであり、FAST / SLOW生成および保存処理はサムネイルの画素契約から独立する。
+
+---
+
+## Library thumbnail result delivery
+
+Worker result notificationは到着待ち受けに使い、定期pollingは行わない。GPUI UI callbackは、thumbnail terminal resultを最大48件、Worker message全体を最大2,048件処理し、画像の登録・cache反映・history記録をバッチ化してから描画更新を通知する。上限到達後に残件があればforeground executorのidle continuation（最短16msの遅延）で次のbounded batchを処理し、各batch間にevent loopが入力を処理できるようにする。Worker通知を起点に必要なbatchを継続し、frame callbackや定期pollingには依存しない。
+
+各terminal display resultのacknowledgement、要求所有権、generation / source revision gateは結果ごとに維持する。Stale、Cancelled、Supersededは現在のsource・request ownershipに対してのみ終結・再投入し、cache budgetや可視要求優先度を配送処理から変更しない。
+
+結果の早期破棄は成功した `ReadyWithGeneration` だけを対象とする。判定の基準は最新のreconcile済み可視・先読み需要であり、reconcile予約中、現在のgrid geometryと需要keyが一致しない、またはkeyが未確定の場合は通常処理する。可視artifact、先読みartifact、requestに対する現在のdisplay demand、generated result、既存failure、force reload、実行中のvideo requestは保護し、generation / source revision gateを含む通常処理へ渡す。
+
+破棄候補は先にresult ACKを行い、その後に同一request keyのWorker in-flight状態を確認する。ACK後もin-flightなら、`TaskFlightGuard`が解放される前の競合を保護するため通常処理する。ACK後にin-flightもなければ、そのbookの`Loading`を解除してpayloadをdropし、metadata、`RenderImage`作成、cache処理へ進まない。ACKで結果とmailboxの所有権を解放するため、後に同じbookが可視・先読み需要へ戻った場合は通常のreconcileから再要求できる。早期破棄はWorker cacheの扱いや需要優先度を変更しない。
 
 ---
 
@@ -218,7 +289,7 @@ available_parallelism()
 
 Library root の medium       Global Goal
 SSD / Unknown                base_goal
-HDD                         max(1, base_goal / 2)
+HDD                         max(1, min(base_goal, 2))
 ```
 
 各処理の負荷は次のように数える。
@@ -229,11 +300,12 @@ Video            => 1 slot
 ```
 
 例えば `base_goal = 8` の状態で SSD root から HDD root へ移動すると、選択 path の
-medium が HDD と判定された時点で `Global Goal = 4` になる。Unknown または SSD root
-へ戻ると `Global Goal = 8` に戻る。root 変更の実経路は
-`LibraryState::start_load_dir_async` であり、既存の `clear_pending_tasks()` に続けて
-worker state の Goal を更新する。Goal 値が変わったときだけ、path、medium、base_goal、
-global_goal を含む1行のログを出す。
+medium が HDD と判定された時点で `Global Goal = 2` になる。Unknown または SSD root
+へ戻ると `Global Goal = 8` に戻る。root 変更時は
+`src/gpui_port/window/library_scan.rs` のバックグラウンドscan内で媒体を判定する。
+scan完了時にoperation generationとrootが現在の選択に一致し、scan generationも有効な場合だけ、
+worker stateのGoalを更新する。Goal値が変わったときだけ、path、medium、base_goal、
+global_goalを含む1行のログを出す。
 
 物理 `Semaphore` の容量は `base_goal` のまま保持する。lane state は `global_goal` と
 Image / Video の running 合計を共有 Mutex 内で管理し、Semaphore の permit を取得した
@@ -248,8 +320,6 @@ Video min = 0 / max = Global であり、両 lane の使用 permit 合計は常�
 例えば Global = 8 で Video だけにbacklogがあれば、Image 0 / Video 8 まで成立する。
 これは固定8並列ではなく、Global permit の空き状況に従う。Image と Video の間に
 7:1、4:4、50:50 などの固定比率や固定 slot を設けない。
-旧 `VIDEO_LANE_SLOTS`、Video 専用 Semaphore、Video を1並列に固定する制御は廃止済みで、
-現行設計には存在しない。
 
 Image と Video は独立した queue を持つが、permit の取得は共有仲裁を通る。専用の
 Scheduler thread は作らず、それぞれの lane worker が共有状態を見て Global permit を
@@ -291,8 +361,7 @@ RAII guard が early-continue を含む各経路で retire を担当するため
 Video は Global permit を取得してから JoinSet に投入する。permit 待ちの Video task を
 先に大量生成して waiter を増やすことはしない。すでに走っている Video は独立した複数の
 in-flight として完了を返し、完了 lane 優先と shared arbitration を通じて次の開始を促す。
-現行の Video thumbnail は代表フレーム1枚であり、同一動画から5%、10%、15%など複数の
-フレームを生成する機能は未実装である。
+Video thumbnail は各動画の代表フレーム1枚を生成する。
 
 重複抑止の flight registry には、要求の識別子だけでなく unique flight id も含める。
 Clear / Remove 後に同じ source の新しい flight が登録された場合でも、古い flight の
@@ -300,12 +369,11 @@ Clear / Remove 後に同じ source の新しい flight が登録された場合�
 `Stale` / `VideoStale` や source revision の検証とは目的が異なる。前者は in-flight
 registry の所有権を守り、後者は古い source の結果を採用しないための仕組みである。
 
-この並列制御はサムネイルの実行資源だけを扱う。Library の3秒周期差分scanは仕様を変えず、
-新規・変更 source を同じ Global 仲裁経路へ送る。同一 revision の retry を再導入しない。
+この並列制御はサムネイルの実行資源だけを扱う。Library の3秒周期差分scanは
+新規・変更 source を同じ Global 仲裁経路へ送る。同一 revision の恒久失敗は再試行しない。
 FAST / SLOW Page Map、PageMapCoordinator、RAR / CBR の SLOW 経路、Viewer が読書中に
-Page Map の有無を変えない制約も変更しない。複数フレームの Video thumbnail は将来検討で
-あり、現行仕様では未実装である。Thumbnail のGlobal仲裁はSLOW Page Mapの責務や
-予約枠を変更するものではなく、Page Map設計そのものとは分離されている。
+Page Map の有無を変えない制約は独立したPage Map設計に従う。Thumbnail のGlobal仲裁は
+SLOW Page Mapの責務や予約枠から分離する。
 
 ---
 
@@ -333,6 +401,17 @@ Page Map は画像本体を保持しない。
 レンダリング結果も保持しない。
 
 FAST Page Map は、軽量メタデータ取得が成立する形式でだけ Ready になる。
+
+現在の軽量解析対象は JPEG / PNG と WebP である。WebP は静止画の VP8 / VP8L / VP8X と
+Animated WebP を扱い、VP8X はフレーム寸法ではなく全体 Canvas 寸法を使う。EXIF Orientation
+があれば論理寸法へ反映する。ZIP / CBZ の Stored はチャンクを飛ばして必要なヘッダーだけを読み、
+Deflate は必要範囲を順次展開する。EXIFなしなら先頭情報で完了し、EXIFフラグありの場合は
+EXIFチャンクまで最大1 MiBを調べる。ZIP / CBZのWebP probeが Invalid / NeedMore を返す場合や
+読み取り上限内で確定できない場合は、拡張子を実体形式とみなさず本単位の既存SLOWへ委譲する。
+SLOWは全体を読み、実体に基づいて形式・寸法を取得し、解析できない入力は従来どおり失敗する。
+ZIP構造・ローカルヘッダー・Deflate展開の読み取りエラーはFAST失敗として保持し、WebP probe結果で
+隠さない。FolderBook / EPUB は既存のFAST読み取り方式と読書順を保ったまま同じprobeを使う。
+RAR / CBRは従来どおりSLOW Page Mapを維持する。
 
 ```text
 FAST Page Map
@@ -496,8 +575,8 @@ FolderBook は archive 展開を必要とせず、各画像 file へ直接アク
 Streaming 計画を session 開始時から安定させることである。
 
 これは FolderBook が常に SLOW という意味ではない。
-FAST 対応画像だけで構成される場合や、画像形式が混在していても全 page descriptor を
-FAST で取得できる場合は `Ready` となり、同期 SLOW は実行しない。
+JPEG / PNG / WebP などFAST対応画像だけで構成される場合や、画像形式が混在していても全 page
+descriptor を FAST で取得できる場合は `Ready` となり、同期 SLOW は実行しない。
 この例外を ZIP / CBZ、RAR / CBR、EPUB などへ一般化しない。
 
 Viewer は、読書 session 開始後に SLOW Page Map 生成を開始しない。

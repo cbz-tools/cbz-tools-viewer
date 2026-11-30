@@ -1,6 +1,7 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use super::decode::DecodedImage;
+use crate::domain::bgra8::Bgra8Pixels;
 
 #[cfg(windows)]
 fn decode_cmyk_ycck_jpeg_impl(data: &[u8]) -> Result<DecodedImage> {
@@ -58,7 +59,7 @@ fn decode_cmyk_ycck_jpeg_impl(data: &[u8]) -> Result<DecodedImage> {
     Ok(DecodedImage {
         width,
         height,
-        pixels: bgra_to_rgba(bgra)?,
+        pixels: Bgra8Pixels::from_bgra(bgra).map_err(anyhow::Error::msg)?,
     })
 }
 
@@ -71,16 +72,6 @@ pub(super) fn decode_cmyk_ycck_jpeg(data: &[u8]) -> Result<DecodedImage> {
     #[cfg(not(windows))]
     {
         let _ = data;
-        bail!("WIC CMYK/YCCK JPEG fallback is only available on Windows");
+        anyhow::bail!("WIC CMYK/YCCK JPEG fallback is only available on Windows");
     }
-}
-
-fn bgra_to_rgba(mut pixels: Vec<u8>) -> Result<Vec<u8>> {
-    if pixels.len() % 4 != 0 {
-        bail!("WIC BGRA buffer length is not a multiple of four");
-    }
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Ok(pixels)
 }

@@ -33,8 +33,8 @@ pub(crate) fn current_book_artifact_generation(
     generations: &BookArtifactGenerations,
     id: &BookId,
 ) -> u64 {
-    generations
-        .lock()
+    let locked = generations.lock();
+    locked
         .ok()
         .and_then(|values| values.get(id).copied())
         .unwrap_or(0)
@@ -43,11 +43,12 @@ pub(crate) fn current_book_artifact_generation(
 pub(crate) fn invalidate_book_artifact_generation(
     generations: &BookArtifactGenerations,
     id: &BookId,
-) {
-    if let Ok(mut values) = generations.lock() {
-        let generation = values.entry(id.clone()).or_insert(0);
-        *generation = generation.saturating_add(1);
-    }
+) -> Option<u64> {
+    let mut values = generations.lock().ok()?;
+    let generation = values.entry(id.clone()).or_insert(0);
+    let retired_generation = *generation;
+    *generation = generation.saturating_add(1);
+    Some(retired_generation)
 }
 
 #[derive(Clone, Debug)]
@@ -407,7 +408,8 @@ impl PageMapCoordinator {
 
                 let page_map_page_count = page_map.page_count();
                 let page_map_bytes = page_map.encode_cache_bytes();
-                let persist_outcome = match page_map_cache.put_page_map_bytes_for_revision(
+
+                match page_map_cache.put_page_map_bytes_for_revision(
                     &book_id,
                     &source_revision,
                     &page_map_bytes,
@@ -441,8 +443,7 @@ impl PageMapCoordinator {
                         );
                         PageMapFastPersistOutcome::Failed
                     }
-                };
-                persist_outcome
+                }
             }
             PageMapBuildStatus::RequiresComplete(reason) => {
                 tracing::debug!(

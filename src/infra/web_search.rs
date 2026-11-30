@@ -51,6 +51,14 @@ pub fn launch(settings: &AppSettings, search_index: usize, token: &str) {
     }
 }
 
+pub fn available_browsers() -> Vec<WebSearchBrowser> {
+    vec![
+        WebSearchBrowser::Chrome,
+        WebSearchBrowser::Edge,
+        WebSearchBrowser::Firefox,
+    ]
+}
+
 pub fn is_valid_entry(entry: &WebSearchEntry) -> bool {
     !entry.display.trim().is_empty() && !entry.link.trim().is_empty() && entry.link.contains("%s")
 }

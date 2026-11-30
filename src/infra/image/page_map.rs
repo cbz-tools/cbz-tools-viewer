@@ -186,6 +186,7 @@ impl JpegMetadataProbe {
                     if width == 0 || height == 0 {
                         return Ok(MetadataProbeResult::Invalid);
                     }
+                    self.pos += 6;
                     self.physical_width = Some(width);
                     self.physical_height = Some(height);
                     self.state = JpegProbeState::SkipSegment {
@@ -300,6 +301,164 @@ pub fn probe_png_metadata(data: &[u8]) -> Result<MetadataProbeResult> {
     }
 }
 
+pub fn probe_webp_metadata(data: &[u8]) -> MetadataProbeResult {
+    if data.len() < 12 {
+        return MetadataProbeResult::NeedMore;
+    }
+    if &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return MetadataProbeResult::Invalid;
+    }
+    let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let Some(riff_end) = riff_size.checked_add(8).filter(|end| *end >= 12) else {
+        return MetadataProbeResult::Invalid;
+    };
+    let Some(header) = data.get(12..20) else {
+        return MetadataProbeResult::NeedMore;
+    };
+    let chunk_length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let payload_start = 20usize;
+    let Some(payload_end) = payload_start.checked_add(chunk_length) else {
+        return MetadataProbeResult::Invalid;
+    };
+    let Some(chunk_end) = payload_end.checked_add(chunk_length & 1) else {
+        return MetadataProbeResult::Invalid;
+    };
+    if chunk_end > riff_end {
+        return MetadataProbeResult::Invalid;
+    }
+
+    match &header[..4] {
+        b"VP8 " => {
+            if chunk_length < 10 {
+                return MetadataProbeResult::Invalid;
+            }
+            let Some(payload) = data.get(payload_start..payload_start + 10) else {
+                return MetadataProbeResult::NeedMore;
+            };
+            if payload[0] & 1 != 0 || payload[3..6] != [0x9d, 0x01, 0x2a] {
+                return MetadataProbeResult::Invalid;
+            }
+            let width = u16::from_le_bytes([payload[6], payload[7]]) as u32 & 0x3fff;
+            let height = u16::from_le_bytes([payload[8], payload[9]]) as u32 & 0x3fff;
+            if width == 0 || height == 0 {
+                return MetadataProbeResult::Invalid;
+            }
+            MetadataProbeResult::Done {
+                format: PageImageFormat::WebP,
+                width,
+                height,
+                bytes_touched: payload_start + 10,
+            }
+        }
+        b"VP8L" => {
+            if chunk_length < 5 {
+                return MetadataProbeResult::Invalid;
+            }
+            let Some(payload) = data.get(payload_start..payload_start + 5) else {
+                return MetadataProbeResult::NeedMore;
+            };
+            if payload[0] != 0x2f {
+                return MetadataProbeResult::Invalid;
+            }
+            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            if bits >> 29 != 0 {
+                return MetadataProbeResult::Invalid;
+            }
+            MetadataProbeResult::Done {
+                format: PageImageFormat::WebP,
+                width: (bits & 0x3fff) + 1,
+                height: ((bits >> 14) & 0x3fff) + 1,
+                bytes_touched: payload_start + 5,
+            }
+        }
+        b"VP8X" => {
+            if chunk_length != 10 {
+                return MetadataProbeResult::Invalid;
+            }
+            let Some(payload) = data.get(payload_start..payload_end) else {
+                return MetadataProbeResult::NeedMore;
+            };
+            let flags = payload[0];
+            if flags & 0xc1 != 0 {
+                return MetadataProbeResult::Invalid;
+            }
+            let width = 1
+                + u32::from(payload[4])
+                + (u32::from(payload[5]) << 8)
+                + (u32::from(payload[6]) << 16);
+            let height = 1
+                + u32::from(payload[7])
+                + (u32::from(payload[8]) << 8)
+                + (u32::from(payload[9]) << 16);
+            if flags & 0x08 == 0 {
+                return MetadataProbeResult::Done {
+                    format: PageImageFormat::WebP,
+                    width,
+                    height,
+                    bytes_touched: payload_end,
+                };
+            }
+            probe_webp_exif(data, chunk_end, riff_end, width, height)
+        }
+        _ => MetadataProbeResult::Invalid,
+    }
+}
+
+fn probe_webp_exif(
+    data: &[u8],
+    mut pos: usize,
+    riff_end: usize,
+    width: u32,
+    height: u32,
+) -> MetadataProbeResult {
+    loop {
+        if pos == riff_end {
+            let (width, height) = logical_dimensions(width, height, ImageOrientation::Normal);
+            return MetadataProbeResult::Done {
+                format: PageImageFormat::WebP,
+                width,
+                height,
+                bytes_touched: pos,
+            };
+        }
+        let Some(header_end) = pos.checked_add(8).filter(|end| *end <= riff_end) else {
+            return MetadataProbeResult::Invalid;
+        };
+        let Some(header) = data.get(pos..header_end) else {
+            return MetadataProbeResult::NeedMore;
+        };
+        let chunk_length =
+            u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let payload_start = header_end;
+        let Some(payload_end) = payload_start.checked_add(chunk_length) else {
+            return MetadataProbeResult::Invalid;
+        };
+        let Some(chunk_end) = payload_end.checked_add(chunk_length & 1) else {
+            return MetadataProbeResult::Invalid;
+        };
+        if chunk_end > riff_end {
+            return MetadataProbeResult::Invalid;
+        }
+        if &header[..4] == b"EXIF" {
+            if data.get(payload_start..payload_end).is_none() {
+                return MetadataProbeResult::NeedMore;
+            }
+            let orientation = webp_orientation(&data[..payload_end]);
+            let (width, height) = logical_dimensions(width, height, orientation);
+            return MetadataProbeResult::Done {
+                format: PageImageFormat::WebP,
+                width,
+                height,
+                bytes_touched: payload_end,
+            };
+        }
+        if data.get(pos..chunk_end).is_none() {
+            return MetadataProbeResult::NeedMore;
+        }
+        pos = chunk_end;
+    }
+}
+
 pub fn read_jpeg_metadata(data: &[u8]) -> Result<(PageImageFormat, u32, u32)> {
     let header =
         turbojpeg::read_header(data).map_err(|e| anyhow::anyhow!("TurboJPEG header: {e}"))?;
@@ -395,6 +554,21 @@ pub fn read_image_metadata_lightweight_first(
                 LightweightImageMetadataOutcome::FallbackRequired
             }
             Err(_) => LightweightImageMetadataOutcome::FallbackRequired,
+        },
+        Some(PageImageFormat::WebP) => match probe_webp_metadata(data) {
+            MetadataProbeResult::Done {
+                format,
+                width,
+                height,
+                ..
+            } => LightweightImageMetadataOutcome::Ready {
+                format,
+                width,
+                height,
+            },
+            MetadataProbeResult::NeedMore | MetadataProbeResult::Invalid => {
+                LightweightImageMetadataOutcome::FallbackRequired
+            }
         },
         Some(_) | None => LightweightImageMetadataOutcome::Unsupported,
     }

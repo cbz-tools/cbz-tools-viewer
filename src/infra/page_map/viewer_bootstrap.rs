@@ -57,18 +57,17 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
         );
     }
 
-    if source_kind != BookSourceKind::Epub {
-        if let Some(cache) = cache.as_ref() {
-            if let Some(page_map) = cache.get_page_map_for_revision(&entry.id, &revision) {
-                tracing::debug!(
-                    path = %entry.path.display(),
-                    page_count = page_map.page_count(),
-                    "viewer page map bootstrap cache hit"
-                );
-                clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
-                return ViewerPageMapMode::Mapped(Arc::new(page_map));
-            }
-        }
+    if source_kind != BookSourceKind::Epub
+        && let Some(cache) = cache.as_ref()
+        && let Some(page_map) = cache.get_page_map_for_revision(&entry.id, &revision)
+    {
+        tracing::debug!(
+            path = %entry.path.display(),
+            page_count = page_map.page_count(),
+            "viewer page map bootstrap cache hit"
+        );
+        clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
+        return ViewerPageMapMode::Mapped(Arc::new(page_map));
     }
 
     if failure_cache.as_ref().is_some_and(|failure_cache| {
@@ -91,29 +90,114 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
     }
 
     match source_kind {
-        BookSourceKind::Zip => {
-            let fast = build_zip_page_map_fast(entry.path.as_ref(), revision.clone());
-            if !matches!(
-                fast.status,
-                crate::infra::page_map::build::PageMapBuildStatus::Ready
-            ) {
-                if matches!(
-                    fast.status,
-                    crate::infra::page_map::build::PageMapBuildStatus::Failed(_)
-                ) {
-                    mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
-                }
-                tracing::debug!(
-                    path = %entry.path.display(),
-                    status = ?fast.status,
-                    "viewer page map bootstrap zip fast unavailable"
-                );
-                return ViewerPageMapMode::Unavailable;
-            }
+        BookSourceKind::Zip => bootstrap_zip_page_map(entry, revision, &cache, &failure_cache),
+        BookSourceKind::Rar => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                "viewer page map bootstrap unavailable for rar/cbr cache miss"
+            );
+            ViewerPageMapMode::Unavailable
+        }
+        BookSourceKind::Folder => {
+            bootstrap_folder_page_map(entry, revision, &cache, &failure_cache)
+        }
+        BookSourceKind::Unsupported => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                "viewer page map bootstrap unavailable for unsupported source"
+            );
+            ViewerPageMapMode::Unavailable
+        }
+        BookSourceKind::Epub => {
+            bootstrap_epub_page_map(entry, revision, map_make_skip, &cache, &failure_cache)
+        }
+    }
+}
+
+fn bootstrap_zip_page_map(
+    entry: &BookMeta,
+    revision: SourceRevision,
+    cache: &Option<PageMapDiskCache>,
+    failure_cache: &Option<ArtifactFailureDiskCache>,
+) -> ViewerPageMapMode {
+    let fast = build_zip_page_map_fast(entry.path.as_ref(), revision.clone());
+    if !matches!(
+        fast.status,
+        crate::infra::page_map::build::PageMapBuildStatus::Ready
+    ) {
+        if matches!(
+            fast.status,
+            crate::infra::page_map::build::PageMapBuildStatus::Failed(_)
+        ) {
+            mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
+        }
+        tracing::debug!(
+            path = %entry.path.display(),
+            status = ?fast.status,
+            "viewer page map bootstrap zip fast unavailable"
+        );
+        return ViewerPageMapMode::Unavailable;
+    }
+    let Some(page_map) = fast.page_map else {
+        tracing::debug!(
+            path = %entry.path.display(),
+            "viewer page map bootstrap zip fast missing page map"
+        );
+        return ViewerPageMapMode::Unavailable;
+    };
+
+    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+        tracing::debug!(
+            path = %entry.path.display(),
+            "viewer page map bootstrap zip source changed before save"
+        );
+        return ViewerPageMapMode::Unavailable;
+    }
+
+    clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
+
+    if let Some(cache) = cache.as_ref() {
+        let page_map_bytes = page_map.encode_cache_bytes();
+        if cache
+            .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
+            .is_err()
+        {
+            tracing::debug!(
+                path = %entry.path.display(),
+                "viewer page map bootstrap zip cache save failed"
+            );
+        }
+    }
+
+    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+        tracing::debug!(
+            path = %entry.path.display(),
+            "viewer page map bootstrap zip source changed after save"
+        );
+        return ViewerPageMapMode::Unavailable;
+    }
+
+    tracing::debug!(
+        path = %entry.path.display(),
+        page_count = page_map.page_count(),
+        "viewer page map bootstrap zip fast mapped"
+    );
+    ViewerPageMapMode::Mapped(Arc::new(page_map))
+}
+
+fn bootstrap_folder_page_map(
+    entry: &BookMeta,
+    revision: SourceRevision,
+    cache: &Option<PageMapDiskCache>,
+    failure_cache: &Option<ArtifactFailureDiskCache>,
+) -> ViewerPageMapMode {
+    let fast = build_book_page_map_fast_from_folder_path(entry.path.as_ref(), revision.clone());
+    match fast.status {
+        FolderPageMapFastStatus::Ready => {
             let Some(page_map) = fast.page_map else {
                 tracing::debug!(
                     path = %entry.path.display(),
-                    "viewer page map bootstrap zip fast missing page map"
+                    "viewer page map bootstrap folder fast missing page map"
                 );
                 return ViewerPageMapMode::Unavailable;
             };
@@ -121,7 +205,7 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
             if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
                 tracing::debug!(
                     path = %entry.path.display(),
-                    "viewer page map bootstrap zip source changed before save"
+                    "viewer page map bootstrap folder source changed before save"
                 );
                 return ViewerPageMapMode::Unavailable;
             }
@@ -136,7 +220,7 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
                 {
                     tracing::debug!(
                         path = %entry.path.display(),
-                        "viewer page map bootstrap zip cache save failed"
+                        "viewer page map bootstrap folder cache save failed"
                     );
                 }
             }
@@ -144,7 +228,7 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
             if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
                 tracing::debug!(
                     path = %entry.path.display(),
-                    "viewer page map bootstrap zip source changed after save"
+                    "viewer page map bootstrap folder source changed after save"
                 );
                 return ViewerPageMapMode::Unavailable;
             }
@@ -152,34 +236,23 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
             tracing::debug!(
                 path = %entry.path.display(),
                 page_count = page_map.page_count(),
-                "viewer page map bootstrap zip fast mapped"
+                "viewer page map bootstrap folder fast mapped"
             );
             ViewerPageMapMode::Mapped(Arc::new(page_map))
         }
-        BookSourceKind::Rar => {
+        FolderPageMapFastStatus::RequiresComplete => {
             tracing::debug!(
                 path = %entry.path.display(),
-                "viewer page map bootstrap unavailable for rar/cbr cache miss"
+                "viewer page map bootstrap folder fast requires complete"
             );
-            ViewerPageMapMode::Unavailable
-        }
-        BookSourceKind::Folder => {
-            let fast =
-                build_book_page_map_fast_from_folder_path(entry.path.as_ref(), revision.clone());
-            match fast.status {
-                FolderPageMapFastStatus::Ready => {
-                    let Some(page_map) = fast.page_map else {
+            match build_book_page_map_slow_from_folder_path(entry.path.as_ref(), revision.clone()) {
+                FolderPageMapSlowOutcome::Success(page_map) => {
+                    if current_source_revision(entry.path.as_ref())
+                        != Some(source_revision_for_entry(entry))
+                    {
                         tracing::debug!(
                             path = %entry.path.display(),
-                            "viewer page map bootstrap folder fast missing page map"
-                        );
-                        return ViewerPageMapMode::Unavailable;
-                    };
-
-                    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
-                        tracing::debug!(
-                            path = %entry.path.display(),
-                            "viewer page map bootstrap folder source changed before save"
+                            "viewer page map bootstrap folder source changed before slow save"
                         );
                         return ViewerPageMapMode::Unavailable;
                     }
@@ -189,20 +262,26 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
                     if let Some(cache) = cache.as_ref() {
                         let page_map_bytes = page_map.encode_cache_bytes();
                         if cache
-                            .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
+                            .put_page_map_bytes_for_revision(
+                                &entry.id,
+                                &source_revision_for_entry(entry),
+                                &page_map_bytes,
+                            )
                             .is_err()
                         {
                             tracing::debug!(
                                 path = %entry.path.display(),
-                                "viewer page map bootstrap folder cache save failed"
+                                "viewer page map bootstrap folder slow cache save failed"
                             );
                         }
                     }
 
-                    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                    if current_source_revision(entry.path.as_ref())
+                        != Some(source_revision_for_entry(entry))
+                    {
                         tracing::debug!(
                             path = %entry.path.display(),
-                            "viewer page map bootstrap folder source changed after save"
+                            "viewer page map bootstrap folder source changed after slow save"
                         );
                         return ViewerPageMapMode::Unavailable;
                     }
@@ -210,188 +289,130 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
                     tracing::debug!(
                         path = %entry.path.display(),
                         page_count = page_map.page_count(),
-                        "viewer page map bootstrap folder fast mapped"
+                        "viewer page map bootstrap folder slow mapped"
                     );
                     ViewerPageMapMode::Mapped(Arc::new(page_map))
                 }
-                FolderPageMapFastStatus::RequiresComplete => {
+                FolderPageMapSlowOutcome::Failure(failure) => {
                     tracing::debug!(
                         path = %entry.path.display(),
-                        "viewer page map bootstrap folder fast requires complete"
-                    );
-                    match build_book_page_map_slow_from_folder_path(
-                        entry.path.as_ref(),
-                        revision.clone(),
-                    ) {
-                        FolderPageMapSlowOutcome::Success(page_map) => {
-                            if current_source_revision(entry.path.as_ref())
-                                != Some(source_revision_for_entry(entry))
-                            {
-                                tracing::debug!(
-                                    path = %entry.path.display(),
-                                    "viewer page map bootstrap folder source changed before slow save"
-                                );
-                                return ViewerPageMapMode::Unavailable;
-                            }
-
-                            clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
-
-                            if let Some(cache) = cache.as_ref() {
-                                let page_map_bytes = page_map.encode_cache_bytes();
-                                if cache
-                                    .put_page_map_bytes_for_revision(
-                                        &entry.id,
-                                        &source_revision_for_entry(entry),
-                                        &page_map_bytes,
-                                    )
-                                    .is_err()
-                                {
-                                    tracing::debug!(
-                                        path = %entry.path.display(),
-                                        "viewer page map bootstrap folder slow cache save failed"
-                                    );
-                                }
-                            }
-
-                            if current_source_revision(entry.path.as_ref())
-                                != Some(source_revision_for_entry(entry))
-                            {
-                                tracing::debug!(
-                                    path = %entry.path.display(),
-                                    "viewer page map bootstrap folder source changed after slow save"
-                                );
-                                return ViewerPageMapMode::Unavailable;
-                            }
-
-                            tracing::debug!(
-                                path = %entry.path.display(),
-                                page_count = page_map.page_count(),
-                                "viewer page map bootstrap folder slow mapped"
-                            );
-                            ViewerPageMapMode::Mapped(Arc::new(page_map))
-                        }
-                        FolderPageMapSlowOutcome::Failure(failure) => {
-                            tracing::debug!(
-                                path = %entry.path.display(),
-                                page_index = ?failure.page_index,
-                                entry_index = ?failure.entry_index,
-                                reason = ?failure.reason,
-                                "viewer page map bootstrap folder slow unavailable"
-                            );
-                            mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
-                            ViewerPageMapMode::Unavailable
-                        }
-                    }
-                }
-                FolderPageMapFastStatus::Failed => {
-                    tracing::debug!(
-                        path = %entry.path.display(),
-                        "viewer page map bootstrap folder fast unavailable"
+                        page_index = ?failure.page_index,
+                        entry_index = ?failure.entry_index,
+                        reason = ?failure.reason,
+                        "viewer page map bootstrap folder slow unavailable"
                     );
                     mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
                     ViewerPageMapMode::Unavailable
                 }
             }
         }
-        BookSourceKind::Unsupported => {
+        FolderPageMapFastStatus::Failed => {
             tracing::debug!(
                 path = %entry.path.display(),
-                "viewer page map bootstrap unavailable for unsupported source"
+                "viewer page map bootstrap folder fast unavailable"
             );
+            mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
             ViewerPageMapMode::Unavailable
         }
-        BookSourceKind::Epub => {
-            let reader = match EpubImageReader::open(entry.path.as_ref()) {
-                Ok(reader) => reader,
-                Err(e) => {
-                    tracing::debug!(
-                        path = %entry.path.display(),
-                        "viewer page map bootstrap epub reader unavailable: {e:#}"
-                    );
-                    return ViewerPageMapMode::Unavailable;
-                }
-            };
+    }
+}
 
-            if let Some(cache) = cache.as_ref() {
-                if let Some(page_map) = cache.get_page_map_for_revision(&entry.id, &revision) {
-                    if page_map.page_count() == reader.page_count() as usize {
-                        tracing::debug!(
-                            path = %entry.path.display(),
-                            page_count = page_map.page_count(),
-                            "viewer page map bootstrap epub cache hit"
-                        );
-                        clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
-                        return ViewerPageMapMode::Mapped(Arc::new(page_map));
-                    }
+fn bootstrap_epub_page_map(
+    entry: &BookMeta,
+    revision: SourceRevision,
+    map_make_skip: bool,
+    cache: &Option<PageMapDiskCache>,
+    failure_cache: &Option<ArtifactFailureDiskCache>,
+) -> ViewerPageMapMode {
+    let reader = match EpubImageReader::open(entry.path.as_ref()) {
+        Ok(reader) => reader,
+        Err(e) => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                "viewer page map bootstrap epub reader unavailable: {e:#}"
+            );
+            return ViewerPageMapMode::Unavailable;
+        }
+    };
 
-                    tracing::debug!(
-                        path = %entry.path.display(),
-                        cached_page_count = page_map.page_count(),
-                        reader_page_count = reader.page_count(),
-                        "viewer page map bootstrap epub cache page count mismatch"
-                    );
-                }
-            }
+    if let Some(cache) = cache.as_ref()
+        && let Some(page_map) = cache.get_page_map_for_revision(&entry.id, &revision)
+    {
+        if page_map.page_count() == reader.page_count() as usize {
+            tracing::debug!(
+                path = %entry.path.display(),
+                page_count = page_map.page_count(),
+                "viewer page map bootstrap epub cache hit"
+            );
+            clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
+            return ViewerPageMapMode::Mapped(Arc::new(page_map));
+        }
 
-            if map_make_skip {
+        tracing::debug!(
+            path = %entry.path.display(),
+            cached_page_count = page_map.page_count(),
+            reader_page_count = reader.page_count(),
+            "viewer page map bootstrap epub cache page count mismatch"
+        );
+    }
+
+    if map_make_skip {
+        tracing::debug!(
+            path = %entry.path.display(),
+            "viewer page map bootstrap skipped epub fast generation"
+        );
+        return ViewerPageMapMode::Unavailable;
+    }
+
+    let fast = build_book_page_map_fast_from_epub_reader(&reader, revision.clone());
+    match fast {
+        EpubPageMapFastOutcome::Ready(page_map) => {
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
                 tracing::debug!(
                     path = %entry.path.display(),
-                    "viewer page map bootstrap skipped epub fast generation"
+                    "viewer page map bootstrap epub source changed before save"
                 );
                 return ViewerPageMapMode::Unavailable;
             }
 
-            let fast = build_book_page_map_fast_from_epub_reader(&reader, revision.clone());
-            match fast {
-                EpubPageMapFastOutcome::Ready(page_map) => {
-                    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
-                        tracing::debug!(
-                            path = %entry.path.display(),
-                            "viewer page map bootstrap epub source changed before save"
-                        );
-                        return ViewerPageMapMode::Unavailable;
-                    }
+            clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
 
-                    clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
-
-                    if let Some(cache) = cache.as_ref() {
-                        let page_map_bytes = page_map.encode_cache_bytes();
-                        if cache
-                            .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
-                            .is_err()
-                        {
-                            tracing::debug!(
-                                path = %entry.path.display(),
-                                "viewer page map bootstrap epub cache save failed"
-                            );
-                        }
-                    }
-
-                    if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
-                        tracing::debug!(
-                            path = %entry.path.display(),
-                            "viewer page map bootstrap epub source changed after save"
-                        );
-                        return ViewerPageMapMode::Unavailable;
-                    }
-
+            if let Some(cache) = cache.as_ref() {
+                let page_map_bytes = page_map.encode_cache_bytes();
+                if cache
+                    .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
+                    .is_err()
+                {
                     tracing::debug!(
                         path = %entry.path.display(),
-                        page_count = page_map.page_count(),
-                        "viewer page map bootstrap epub fast mapped"
+                        "viewer page map bootstrap epub cache save failed"
                     );
-                    ViewerPageMapMode::Mapped(Arc::new(page_map))
-                }
-                EpubPageMapFastOutcome::RequiresComplete => {
-                    // Viewer は EPUB の complete / slow Page Map を作らない。
-                    // FAST が通らなければ reader を優先して unavailable にする。
-                    tracing::debug!(
-                        path = %entry.path.display(),
-                        "viewer page map bootstrap epub fast requires complete"
-                    );
-                    ViewerPageMapMode::Unavailable
                 }
             }
+
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    "viewer page map bootstrap epub source changed after save"
+                );
+                return ViewerPageMapMode::Unavailable;
+            }
+
+            tracing::debug!(
+                path = %entry.path.display(),
+                page_count = page_map.page_count(),
+                "viewer page map bootstrap epub fast mapped"
+            );
+            ViewerPageMapMode::Mapped(Arc::new(page_map))
+        }
+        EpubPageMapFastOutcome::RequiresComplete => {
+            // Viewer は EPUB の complete / slow Page Map を作らない。
+            // FAST が通らなければ reader を優先して unavailable にする。
+            tracing::debug!(
+                path = %entry.path.display(),
+                "viewer page map bootstrap epub fast requires complete"
+            );
+            ViewerPageMapMode::Unavailable
         }
     }
 }

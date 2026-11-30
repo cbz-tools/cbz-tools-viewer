@@ -268,7 +268,7 @@ pub(crate) fn build_folder_page_map_fast_lanes(
             };
         };
         let format_hint = match format_hint {
-            PageFormat::Jpeg | PageFormat::Png => format_hint,
+            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP => format_hint,
             _ => {
                 return FolderPageMapFastLaneOutput {
                     status: FolderPageMapFastStatus::RequiresComplete,
@@ -411,8 +411,8 @@ pub(crate) fn build_zip_page_map_fast_lanes(reader: &ZipReader) -> ZipPageMapFas
     let mut slowest_fallback_entry = None;
 
     for info in reader.page_map_image_entry_infos() {
-        compressed_bytes_seen += info.compressed_size;
-        uncompressed_bytes_seen += info.uncompressed_size;
+        compressed_bytes_seen = compressed_bytes_seen.saturating_add(info.compressed_size);
+        uncompressed_bytes_seen = uncompressed_bytes_seen.saturating_add(info.uncompressed_size);
 
         let meta = match read_zip_page_map_fast_entry(reader, info.entry_index as usize) {
             ZipPageMapFastEntryResult::Ready(meta) => meta,
@@ -523,8 +523,10 @@ pub(crate) fn build_zip_page_map_fast_lanes(reader: &ZipReader) -> ZipPageMapFas
         if meta.used_lightweight {
             lightweight_pages += 1;
         }
-        compressed_bytes_touched += meta.compressed_bytes_touched;
-        uncompressed_bytes_produced += meta.uncompressed_bytes_produced;
+        compressed_bytes_touched =
+            compressed_bytes_touched.saturating_add(meta.compressed_bytes_touched);
+        uncompressed_bytes_produced =
+            uncompressed_bytes_produced.saturating_add(meta.uncompressed_bytes_produced);
         pages.push(PageDescriptor {
             format: meta.format,
             width: meta.width,
@@ -639,7 +641,7 @@ fn fallback_zip_page_map_jpeg_entry(
     let (format, width, height) = metadata;
     let elapsed = full_read_elapsed + metadata_elapsed;
 
-    tracing::debug!(
+    tracing::trace!(
         page_index = info.page_index,
         entry_index = info.entry_index,
         entry_name = info.name,

@@ -1,5 +1,7 @@
 # L1 / L2 Streaming Cache
 
+非圧縮画素はBGRA8契約に従う。デコード入口・型・エンコード出口は [ImagePipeline.md](ImagePipeline.md) に定義する。本書はL1/L2のPolicy・Planner・Manager・Cacheの責務、容量・保持順序・退避規則を定義する。
+
 ## 実装対応
 
 | 層 | メモリ | 概念 | 主な実装 |
@@ -7,7 +9,7 @@
 | L2 | RAM | Policy | `SimpleStreamingCachePolicy` |
 | L2 | RAM | Planner | `StreamingCachePlanner` |
 | L2 | RAM | Manager | `ViewerWorkerManager` |
-| L2 | RAM | Cache | `RgbaPageCache` |
+| L2 | RAM | Cache | `BgraPageCache` |
 | L1 | VRAM | Warmup Planner | `plan_gpu_warmup()` |
 | L1 | VRAM | Future | `GpuWarmupCache` |
 | L1 | VRAM | History | `GpuTextureHistory` |
@@ -18,7 +20,7 @@
 SimpleStreamingCachePolicy → Policy
 StreamingCachePlanner      → Planner
 ViewerWorkerManager        → Manager
-RgbaPageCache              → Cache
+BgraPageCache              → Cache
 plan_gpu_warmup()           → Warmup Planner
 GpuWarmupCache             → Future
 GpuTextureHistory          → History
@@ -32,7 +34,7 @@ GpuTextureHistory          → History
 
 ```text
 L2
-    RAM上のRGBA Cache
+    RAM上のBGRA8 Cache
         ↓
 L1
     VRAM上のGPU Texture Cache
@@ -49,7 +51,7 @@ Manager
 Cache
 ```
 
-によって、表示候補ページのRGBAをRAM上へ準備する。
+によって、表示候補ページのBGRA8をRAM上へ準備する。
 
 L1は、
 
@@ -69,7 +71,7 @@ L1
     VRAM上のGPU Texture Cache
 
 L2
-    RAM上のRGBA Cache
+    RAM上のBGRA8 Cache
 ```
 
 L1は描画に直接利用できる最終キャッシュである。
@@ -79,11 +81,21 @@ L2はL1へTextureを供給する中間キャッシュである。
 CPUデコード結果が直接表示に使われるinteractive経路は存在するが、
 本書ではストリーミングキャッシュのL1 / L2構成を対象とする。
 
-Visible spreadのAnimation stream requestは左右を分離し、既存の`interactive-even` / `interactive-odd` workerでside別に処理する。左右は独立してin-flight / refillでき、left/right barrierは設けない。初回display start synchronizationは別責務であり、左右の初回チャンクがdisplay commitまでに揃った場合だけ同一baselineを共有する。UI側の`ColorImage`生成とtexture uploadはUI threadで行う。Animation全体をUI thread外へ移すものではない。WebPは`WebpAnimFrameSource`（`webp-anim`）、GIFは`GifAnimFrameSource`（`zengif`）を使う。
+Visible spreadのAnimation stream requestは左右を分離し、既存の`interactive-even` / `interactive-odd` workerでside別に処理する。左右は独立してin-flight / refillでき、left/right barrierは設けない。初回display start synchronizationは別責務であり、左右の初回チャンクがdisplay commitまでに揃った場合だけ同一baselineを共有する。UI側の`RenderImage`生成とtexture uploadはUI threadで行う。Animation全体をUI thread外へ移すものではない。WebPは`WebpAnimFrameSource`（`webp-anim`）、GIFは`GifAnimFrameSource`（`zengif`）を使う。
 
 ---
 
-# L2：RAM RGBA Cache
+# L2：RAM BGRA8 Cache
+
+## 画素形式と供給境界
+
+L2 Ready / Cacheの非圧縮画素は、`DecodedImage` / `FrameData` が保証するBGRA8（Straight alpha、1画素4バイト）とする。Workerで正規化した後にL2へ渡し、Cache内ではRGBA/BGRAの色順変換を行わない。
+
+識別子は `BgraPageCache`、`BgraCacheKey`、`TooLargeForBgBgra` とする。ユーザー設定キー `viewer_rgba_cache_max_mb` は既存設定の互換性のため保持する。cache key構造、`RenderSignature`、使用byte数、protected pages、admission / eviction、Too-Largeの判定と再補充は各責務の規則に従う。GPUへ渡す際は唯一所有するフレームをmoveし、共有中はGPUIのFrame所有bufferへ必要な1回のコピーを行う。詳細は [ImagePipeline.md](ImagePipeline.md) を参照する。
+
+### Background L2 decode size
+
+静止画のBackground L2は、既存Single要求と同じFull Equivalentの幅・高さで1物理ページをdecodeする。Single／Spread／AUTO、表紙Blank、右ページ、終端ページによって寸法を変えない。表示単位と優先順位は既存Policy／Plannerに従い、表示時の組合せ・縮小は既存GPU描画経路で扱う。既存の画質別デコード、Originalの原寸・安全制約、max texture、元画像を拡大しない規則、L2 byte budgetを維持するため、Full画像によって格納ページ数が減る場合がある。この規則はInteractive、L1 Future／History、SPADのdecode要求寸法を変更しない。Speedの通常JPEG／静止PNGは要求と別に生成targetを制限する（ImagePipeline.md）。
 
 ## Policy
 
@@ -98,7 +110,7 @@ Policyは、
 出力はDesired Sequenceである。
 
 Page MapありAUTOでは、表示 unit を起点にした順序を同じ出力形式で返す。
-Single / Spread / Page Mapなしでは、従来の physical page Policy を使う。
+Single / Spread / Page Mapなしでは physical page Policy を使う。
 
 入力は、
 
@@ -269,6 +281,8 @@ ManagerはPlannerの結果を実行する。
 
 Manager内で別の優先順位を再計算しない。
 
+現在本の実効画質が変わったUpdateでは、新しい条件の計画・結果採用より前に、Cache内の画質不一致BGRA entryをまとめて無効化する。同画質Updateでは実行せず、通常evictionとも区別する。無効化後も同じCacheの上限を保ち、entryを除去した場合だけmutation revisionを更新する。
+
 ---
 
 ## Cache
@@ -276,7 +290,7 @@ Manager内で別の優先順位を再計算しない。
 Cacheは、
 
 ```text
-表示候補ページのRGBA
+表示候補ページのBGRA8
 ```
 
 をRAM上に保持する。
@@ -324,10 +338,10 @@ completion admission での退避候補
 
 ## Too-Large Pages
 
-RGBAがL2へ収まらないページ、またはinsert後に保持されなかったページは、
+BGRA8がL2へ収まらないページ、またはinsert後に保持されなかったページは、
 
 ```text
-TooLargeForBgRgba
+TooLargeForBgBgra
 InsertDidNotSurvive
 ```
 
@@ -337,7 +351,7 @@ InsertDidNotSurvive
 
 interactive表示経路は別であり、表示不能を意味しない。
 
-completion admission の drop は別扱いであり、TooLargeForBgRgba には記録しない。
+completion admission のdropは別扱いであり、`TooLargeForBgBgra` には記録しない。
 
 ---
 
@@ -347,7 +361,7 @@ completion admission の drop は別扱いであり、TooLargeForBgRgba には�
 
 L1は、表示用GPU Textureを保持する層である。
 
-現在は責務を二つに分ける。
+責務を二つに分ける。
 
 ```text
 Future
@@ -414,8 +428,8 @@ Futureは、
 
 を保持する未来専用GPU L1である。
 
-L2は、新規TextureをL1へuploadする際のRGBA供給元である。
-一度L1へuploadされたTextureは、対応するRGBAがL2からevictされても、
+L2は、新規TextureをL1へuploadする際のBGRA8供給元である。
+一度L1へuploadされたTextureは、対応するBGRA8がL2からevictされても、
 それだけを理由に直ちに削除しない。
 L1 Textureの寿命は、Desired Future / History、現在の表示要件、
 L1容量、およびL1内の優先順位によって決定する。
@@ -551,6 +565,8 @@ History
 
 # 責務境界
 
+L2からL1 Futureへ渡す非圧縮画素もBGRA8とする。GPU向けの`RenderImage`にはBGRAを渡し、表示直前の色順交換は行わない。GPU Textureの保持、FutureからHistoryへの昇格、L1に残るTextureの寿命はL1の責務である。
+
 ## Policyは優先順位を決める
 
 ```text
@@ -677,7 +693,7 @@ History
 L2は、
 
 ```text
-表示候補ページのRGBAをRAM上へ準備する
+表示候補ページのBGRA8をRAM上へ準備する
 ```
 
 ことを担当する。
@@ -695,7 +711,7 @@ L1とL2は上下関係ではあるが、同じ方針を重複して持たない�
 
 ```text
 L2
-    どのRGBAを準備するか
+    どのBGRA8を準備するか
 
 L1
     どのTextureを保持するか
@@ -704,3 +720,11 @@ L1
 をそれぞれ独立して決定する。
 
 アルゴリズム変更は、このL1 / L2境界と各責務境界を越えないことを原則とする。
+
+## 恒久キャッシュ観測パネル（Viewer）
+
+Debugビルドで `RUST_LOG=cbz_viewer=debug` または `RUST_LOG=cbz_viewer=trace` を明示すると Viewer で L1 Future / L1 History / L2 RAM / SPAD Prev / SPAD Next の観測パネルを表示する。それ以外およびReleaseビルドでは非表示とし、追加の更新 Task・通知を発生させない。L1 はアプリ管理の容量見積りであり実 VRAM 使用量ではない。L2 の世代・対象本・取得失敗、SPAD の対象有無・処理状態を区別する。初期位置は左端から8px、Toolbar下端から8pxとし、タイトルのドラッグで Viewer 内を移動できる。位置は永続化しない。
+
+観測専用の独立 Entity が既存管理値を参照し、ON 時のみ 250ms 間隔で snapshot を取得する。表示値が変化した場合のみ当該 Entity に notify し、Window 終了時には Task を破棄する。キャッシュ予算・補充・eviction・dispatch・Worker の挙動を変更しない。
+
+観測機能はDebug専用の表示機能として、環境変数、描画 Entity、状態取得 API、更新 Task、描画接続から構成する。

@@ -209,6 +209,51 @@ impl SessionState {
         }
     }
 
+    /// Save Library-owned session fields without overwriting state written by
+    /// a Viewer process while the Library window remained open.
+    pub fn save_library_fields(&self) {
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&Self::file_path()) else {
+            tracing::warn!("failed to lock session state");
+            return;
+        };
+        let mut latest = Self::load();
+        latest.window_x = self.window_x;
+        latest.window_y = self.window_y;
+        latest.window_w = self.window_w;
+        latest.window_h = self.window_h;
+        latest.last_dir = self.last_dir.clone();
+        latest.sort_key = self.sort_key.clone();
+        latest.sort_order = self.sort_order.clone();
+        latest.grid_scroll_y = self.grid_scroll_y;
+        latest.selected_path = self.selected_path.clone();
+        latest.favorite_dirs = self.favorite_dirs.clone();
+        latest.filter_text = self.filter_text.clone();
+        latest.left_pane_tab = self.left_pane_tab;
+        latest.history_view = self.history_view;
+        latest.left_pane_visible = self.left_pane_visible;
+        latest.left_pane_width = self.left_pane_width;
+        latest.history = self.history.clone();
+        latest.save();
+    }
+
+    pub fn save_viewer_geometry(rect: Option<(f32, f32, f32, f32)>, maximized: Option<bool>) {
+        let Ok(_lock) = crate::infra::config_io::lock_for_update(&Self::file_path()) else {
+            tracing::warn!("failed to lock session state");
+            return;
+        };
+        let mut latest = Self::load();
+        if let Some((x, y, w, h)) = rect {
+            latest.viewer_window_x = Some(x);
+            latest.viewer_window_y = Some(y);
+            latest.viewer_window_w = Some(w);
+            latest.viewer_window_h = Some(h);
+        }
+        if let Some(value) = maximized {
+            latest.viewer_window_maximized = Some(value);
+        }
+        latest.save();
+    }
+
     fn file_path() -> PathBuf {
         app_base_dir().join("session.json")
     }
@@ -217,7 +262,7 @@ impl SessionState {
 
     /// バリデーション済みの初期ウィンドウ位置とサイズを返す。
     /// 保存された位置がモニタ上にない場合はプライマリモニタ中央にフォールバック。
-    pub fn valid_window_geometry(&self) -> (eframe::egui::Pos2, eframe::egui::Vec2) {
+    pub fn valid_window_geometry(&self) -> [f32; 4] {
         let w = if self.window_w >= 400.0 {
             self.window_w
         } else {
@@ -229,22 +274,22 @@ impl SessionState {
             Self::DEFAULT_H
         };
 
-        if let (Some(x), Some(y)) = (self.window_x, self.window_y) {
-            if is_pos_on_screen(x, y, w, h) {
-                return (eframe::egui::pos2(x, y), eframe::egui::vec2(w, h));
-            }
+        if let (Some(x), Some(y)) = (self.window_x, self.window_y)
+            && is_pos_on_screen(x, y, w, h)
+        {
+            return [x, y, w, h];
         }
 
         // プライマリモニタ中央へフォールバック
         let (mw, mh) = primary_monitor_size();
         let cx = ((mw - w) * 0.5).max(0.0);
         let cy = ((mh - h) * 0.5).max(0.0);
-        (eframe::egui::pos2(cx, cy), eframe::egui::vec2(w, h))
+        [cx, cy, w, h]
     }
 
     /// Viewer 用に保存した初期ウィンドウ位置とサイズを返す。
     /// 保存値が不足している場合やサイズが不正な場合は `None`。
-    pub fn valid_viewer_window_geometry(&self) -> Option<(eframe::egui::Pos2, eframe::egui::Vec2)> {
+    pub fn valid_viewer_window_geometry(&self) -> Option<[f32; 4]> {
         let (Some(x), Some(y), Some(w), Some(h)) = (
             self.viewer_window_x,
             self.viewer_window_y,
@@ -259,7 +304,7 @@ impl SessionState {
         if w <= 0.0 || h <= 0.0 {
             return None;
         }
-        Some((eframe::egui::pos2(x, y), eframe::egui::vec2(w, h)))
+        Some([x, y, w, h])
     }
 
     #[cfg(windows)]

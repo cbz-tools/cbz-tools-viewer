@@ -51,6 +51,33 @@ impl PageMapDiskCache {
         self.get_page_map_for_revision_inner(id, revision, false)
     }
 
+    pub fn get_page_count_for_revision(
+        &self,
+        id: &BookId,
+        revision: &SourceRevision,
+    ) -> Option<usize> {
+        if !revision.is_persistable() {
+            return None;
+        }
+        let path = self.page_map_path(id, revision);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return None;
+        };
+        match BookPageMap::decode_cache_page_count(&bytes, revision) {
+            Some(page_count) => Some(page_count),
+            None => {
+                tracing::debug!(
+                    id = %id.0.to_hex(),
+                    source_revision = ?revision,
+                    cache_path = %path.display(),
+                    "page-map cache miss"
+                );
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
     fn get_page_map_for_revision_inner(
         &self,
         id: &BookId,
@@ -171,42 +198,77 @@ impl PageMapDiskCache {
         Ok(removed)
     }
 
-    /// current revision 以外の同一 BookId の Page Map を削除する。
-    pub fn prune_page_maps_except_revision(
+    /// current revision 以外の同一 BookId の Page Map 候補を列挙する。
+    /// Cache artifact gate を取る前に呼び、ディレクトリ走査を排他範囲から外す。
+    pub(crate) fn obsolete_page_map_candidates(
         &self,
         id: &BookId,
         revision: &SourceRevision,
-    ) -> Result<usize> {
+    ) -> Result<Vec<PathBuf>> {
         if !revision.is_persistable() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let hex = id.0.to_hex();
         let dir = self.root.join(&hex[..2]);
-        if !dir.exists() {
-            return Ok(0);
-        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
         let current_name = self
             .page_map_path(id, revision)
             .file_name()
             .map(|name| name.to_owned());
 
-        let mut removed = 0usize;
-        for entry in std::fs::read_dir(&dir)? {
+        let mut candidates = Vec::new();
+        for entry in entries {
             let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            if current_name.as_deref() != Some(name)
-                && name
+            let name = entry.file_name();
+            if current_name.as_deref() == Some(name.as_os_str())
+                || !name
                     .to_str()
                     .is_some_and(|name| name.starts_with(hex.as_str()) && name.ends_with(".pmap"))
-                && std::fs::remove_file(&path).is_ok()
             {
-                removed += 1;
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_file() {
+                candidates.push(path);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Delete only candidates found before the artifact gate was acquired.
+    pub(crate) fn remove_obsolete_page_map_candidates(
+        &self,
+        id: &BookId,
+        revision: &SourceRevision,
+        candidates: &[PathBuf],
+    ) -> Result<usize> {
+        if !revision.is_persistable() {
+            return Ok(0);
+        }
+        let hex = id.0.to_hex();
+        let current_path = self.page_map_path(id, revision);
+        let current_name = current_path.file_name().map(|name| name.to_owned());
+        let current_parent = current_path.parent();
+        let mut removed = 0;
+        for path in candidates {
+            let is_obsolete_candidate = path.parent() == current_parent
+                && path.file_name().is_some_and(|name| {
+                    current_name.as_deref() != Some(name)
+                        && name.to_str().is_some_and(|name| {
+                            name.starts_with(hex.as_str()) && name.ends_with(".pmap")
+                        })
+                });
+            if !is_obsolete_candidate {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(removed)

@@ -128,40 +128,73 @@ impl DiskCache {
         Ok(removed)
     }
 
-    /// current revision 以外の同一 BookId のサムネイルを削除する。
-    pub fn prune_thumbs_except(
+    /// current revision 以外の同一 BookId のサムネイル候補を列挙する。
+    /// Cache artifact gate を取る前に呼び、ディレクトリ走査を排他範囲から外す。
+    pub(crate) fn obsolete_thumb_candidates(
         &self,
         id: &BookId,
         file_size: u64,
         modified: Option<SystemTime>,
-    ) -> Result<usize> {
+    ) -> Result<Vec<PathBuf>> {
         let hex = id.0.to_hex();
         let dir = self.root.join(&hex[..2]);
-        if !dir.exists() {
-            return Ok(0);
-        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
         let current_name = self
             .thumb_path(id, file_size, modified)
             .file_name()
             .map(|name| name.to_owned());
 
-        let mut removed = 0usize;
-        for entry in std::fs::read_dir(&dir)? {
+        let mut candidates = Vec::new();
+        for entry in entries {
             let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            if current_name.as_deref() != Some(name)
-                && name
+            let name = entry.file_name();
+            if current_name.as_deref() == Some(name.as_os_str())
+                || !name
                     .to_str()
                     .is_some_and(|name| name.starts_with(hex.as_str()) && name.ends_with(".webp"))
-                && std::fs::remove_file(&path).is_ok()
             {
-                removed += 1;
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_file() {
+                candidates.push(path);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Delete only candidates found before the artifact gate was acquired.
+    pub(crate) fn remove_obsolete_thumb_candidates(
+        &self,
+        id: &BookId,
+        file_size: u64,
+        modified: Option<SystemTime>,
+        candidates: &[PathBuf],
+    ) -> Result<usize> {
+        let hex = id.0.to_hex();
+        let current_path = self.thumb_path(id, file_size, modified);
+        let current_name = current_path.file_name().map(|name| name.to_owned());
+        let current_parent = current_path.parent();
+        let mut removed = 0;
+        for path in candidates {
+            let is_obsolete_candidate = path.parent() == current_parent
+                && path.file_name().is_some_and(|name| {
+                    current_name.as_deref() != Some(name)
+                        && name.to_str().is_some_and(|name| {
+                            name.starts_with(hex.as_str()) && name.ends_with(".webp")
+                        })
+                });
+            if !is_obsolete_candidate {
+                continue;
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(removed)

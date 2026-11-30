@@ -19,7 +19,9 @@ use std::io::Read as _;
 // encoding_rs: Shift-JIS (CP932) ZIP ファイル名のデコードに使用
 
 use crate::domain::page_map::PageImageFormat;
-use crate::infra::image::page_map::{JpegMetadataProbe, MetadataProbeResult, probe_png_metadata};
+use crate::infra::image::page_map::{
+    JpegMetadataProbe, MetadataProbeResult, probe_png_metadata, probe_webp_metadata,
+};
 use crate::util::{archive_path::is_supported_image_name, natural_sort};
 
 use super::{
@@ -452,6 +454,37 @@ fn read_page_map_metadata_stored(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPage
                 ZipPageMapIssueReason::InvalidHeader,
             )),
         },
+        Some(PageImageFormat::WebP) => {
+            const LIMIT: usize = 1024 * 1024;
+            let prefix = &raw[..raw.len().min(LIMIT)];
+            match probe_webp_metadata(prefix) {
+                MetadataProbeResult::Done {
+                    format,
+                    width,
+                    height,
+                    bytes_touched,
+                } => Ok(ZipPageMapReadOutcome::Ready(ZipPageMapMetadataRead {
+                    format,
+                    width,
+                    height,
+                    used_lightweight: true,
+                    compressed_bytes_touched: bytes_touched,
+                    uncompressed_bytes_produced: bytes_touched,
+                })),
+                MetadataProbeResult::NeedMore => {
+                    Ok(ZipPageMapReadOutcome::SlowRequired(if raw.len() >= LIMIT {
+                        ZipPageMapSlowReason::HeaderLimit
+                    } else {
+                        ZipPageMapSlowReason::UnsupportedLightweightFormat
+                    }))
+                }
+                // The name is only a hint; let the book-level SLOW path identify
+                // valid non-WebP content stored with a .webp extension.
+                MetadataProbeResult::Invalid => Ok(ZipPageMapReadOutcome::SlowRequired(
+                    ZipPageMapSlowReason::UnsupportedLightweightFormat,
+                )),
+            }
+        }
         Some(_) => Ok(ZipPageMapReadOutcome::SlowRequired(
             ZipPageMapSlowReason::UnsupportedLightweightFormat,
         )),
@@ -479,17 +512,32 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
         page_map_format_for_name(&entry.name),
         Some(PageImageFormat::Png)
     );
-    if !is_jpeg && !is_png {
+    let is_webp = matches!(
+        page_map_format_for_name(&entry.name),
+        Some(PageImageFormat::WebP)
+    );
+    if !is_jpeg && !is_png && !is_webp {
         return Ok(ZipPageMapReadOutcome::SlowRequired(
             ZipPageMapSlowReason::UnsupportedLightweightFormat,
         ));
     }
 
     loop {
+        let request_len = if is_webp && decoded.is_empty() {
+            32
+        } else {
+            buf.len()
+                .min(MAX_HEADER_BYTES.saturating_sub(decoded.len()))
+        };
         let read_len = decoder
-            .read(&mut buf)
+            .read(&mut buf[..request_len])
             .with_context(|| format!("deflate '{}'", entry.name))?;
         if read_len == 0 {
+            if is_webp {
+                return Ok(ZipPageMapReadOutcome::SlowRequired(
+                    ZipPageMapSlowReason::UnsupportedLightweightFormat,
+                ));
+            }
             return Ok(ZipPageMapReadOutcome::Failed(
                 ZipPageMapIssueReason::DeflateError,
             ));
@@ -501,7 +549,9 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
             ));
         }
 
-        let probe_result = if is_jpeg {
+        let probe_result = if is_webp {
+            probe_webp_metadata(&decoded)
+        } else if is_jpeg {
             jpeg_probe.feed(&decoded)?
         } else {
             probe_png_metadata(&decoded)?
@@ -517,6 +567,11 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
                 continue;
             }
             MetadataProbeResult::Invalid => {
+                if is_webp {
+                    return Ok(ZipPageMapReadOutcome::SlowRequired(
+                        ZipPageMapSlowReason::UnsupportedLightweightFormat,
+                    ));
+                }
                 return Ok(ZipPageMapReadOutcome::Failed(
                     ZipPageMapIssueReason::InvalidHeader,
                 ));

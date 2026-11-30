@@ -1,6 +1,13 @@
+use std::sync::OnceLock;
+
 use crate::domain::performance::PerformanceResources;
 
 pub fn detect_pc_resources() -> PerformanceResources {
+    static RESOURCES: OnceLock<PerformanceResources> = OnceLock::new();
+    RESOURCES.get_or_init(detect_pc_resources_uncached).clone()
+}
+
+fn detect_pc_resources_uncached() -> PerformanceResources {
     let logical_cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)

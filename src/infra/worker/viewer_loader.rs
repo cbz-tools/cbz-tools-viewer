@@ -22,8 +22,13 @@ use lru::LruCache;
 
 use crate::{
     domain::app_settings::ViewerQuality,
-    domain::page::ImageFormatHint,
-    infra::{archive::folder::FolderImageReader, archive::open_book_reader, image::decode as img},
+    domain::{page::ImageFormatHint, page_map::SourceRevision},
+    infra::{
+        archive::folder::FolderImageReader,
+        archive::open_book_reader,
+        cache::viewer_bgra::{BgraContentIdentity, frames_content_identity},
+        image::decode as img,
+    },
     repaint::RepaintNotifier,
 };
 
@@ -39,18 +44,48 @@ enum ViewerFrameStage {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimationStartMode {
+    Replace,
+    LoopAppend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewerRequestKind {
     Display,
-    AnimationStreamStart,
+    AnimationStreamStart(AnimationStartMode),
     AnimationStreamFill,
-    AnimationStreamPrune,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerResultKind {
     Display,
     AnimationFramesChunk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnimationStreamFailure {
+    Retryable,
+    RestartRequired,
+    InvalidInput,
+    Decode,
+}
+
+impl AnimationStreamFailure {
+    fn from_source_error(error: &anyhow::Error) -> Self {
+        use std::io::ErrorKind;
+
+        let retryable = error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(io.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION on Windows.
+                || (cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)))
+        });
+        if retryable {
+            Self::Retryable
+        } else {
+            Self::InvalidInput
+        }
+    }
 }
 
 // ── 公開型 ────────────────────────────────────────────────────────────────────
@@ -70,6 +105,7 @@ pub struct ViewerRequest {
     pub display_w: u32,
     /// 表示高さ（px）。縦長ページの target 推定に使用。0 = 高さ制約なし
     pub display_h: u32,
+    pub full_equivalent_w: u32,
     /// ビューア画質プロファイル
     pub quality: ViewerQuality,
     /// GPU テクスチャ上限（wgpu max_texture_dimension_2d）。0 = 8192 として扱う
@@ -91,13 +127,16 @@ pub struct ViewerRequest {
 /// ページロード結果。
 #[derive(Clone, Debug)]
 pub struct ViewerResult {
+    pub request_kind: ViewerRequestKind,
     /// 対応するリクエスト ID（古い結果は UI 側で破棄）
     pub request_id: u64,
     /// 左ページのデコード済みフレーム列（None = ブランク or エラー）
     /// Arc 共有: キャッシュヒット時のコピーコストなし
     pub left: Option<Arc<Vec<img::FrameData>>>,
+    pub(crate) left_content_identity: Option<BgraContentIdentity>,
     /// 右ページのデコード済みフレーム列
     pub right: Option<Arc<Vec<img::FrameData>>>,
+    pub(crate) right_content_identity: Option<BgraContentIdentity>,
     /// アーカイブのページ数（初回ロード時に確定）
     pub page_count: u32,
     /// 左ページの元の幅（リサイズ前）
@@ -110,12 +149,19 @@ pub struct ViewerResult {
     pub right_orig_h: u32,
     /// エラーメッセージ（Some の場合は表示に失敗）
     pub error: Option<String>,
+    pub(crate) animation_stream_failure: Option<AnimationStreamFailure>,
+    /// The request was deliberately discarded before work began.
+    pub cancelled: bool,
     /// 結果種別
     pub kind: ViewerResultKind,
-    /// 左ページが animation stream の初回チャンクか
+    /// 左ページのフレームが animation stream 由来か
     pub left_is_animation_stream: bool,
-    /// 右ページが animation stream の初回チャンクか
+    /// 右ページのフレームが animation stream 由来か
     pub right_is_animation_stream: bool,
+    /// 左ページが全フレーム保持型のアニメーションか
+    pub left_is_animation_ready: bool,
+    /// 右ページが全フレーム保持型のアニメーションか
+    pub right_is_animation_ready: bool,
     /// animation stream chunk の exhausted 状態（左）
     pub left_stream_exhausted: bool,
     /// animation stream chunk の exhausted 状態（右）
@@ -131,13 +177,58 @@ pub struct ViewerResult {
     /// 要求時ページ（stale時のcache判断用）
     pub page_left: Option<u32>,
     pub page_right: Option<u32>,
-    /// ワーカー要求時の表示条件（RGBA cache key整合性用）
+    /// ワーカー要求時の表示条件（BGRA8 cache key整合性用）
     pub request_display_w: u32,
     pub request_display_h: u32,
+    pub request_full_equivalent_w: u32,
     pub request_quality: ViewerQuality,
     pub request_max_tex_side: u32,
     /// 実行worker名
     pub worker: String,
+}
+
+impl ViewerResult {
+    fn cancelled(req: &ViewerRequest, worker: &str) -> Self {
+        Self {
+            request_id: req.id,
+            request_kind: req.kind,
+            left: None,
+            left_content_identity: None,
+            right: None,
+            right_content_identity: None,
+            page_count: 0,
+            left_orig_w: 0,
+            left_orig_h: 0,
+            right_orig_w: 0,
+            right_orig_h: 0,
+            error: None,
+            animation_stream_failure: None,
+            cancelled: true,
+            kind: match req.kind {
+                ViewerRequestKind::AnimationStreamStart(_)
+                | ViewerRequestKind::AnimationStreamFill => ViewerResultKind::AnimationFramesChunk,
+                ViewerRequestKind::Display => ViewerResultKind::Display,
+            },
+            left_is_animation_stream: false,
+            right_is_animation_stream: false,
+            left_is_animation_ready: false,
+            right_is_animation_ready: false,
+            left_stream_exhausted: false,
+            right_stream_exhausted: false,
+            queue_wait_ms: 0,
+            decode_ms: 0,
+            view_idx: req.view_idx,
+            nav_id: req.nav_id,
+            page_left: req.page_left,
+            page_right: req.page_right,
+            request_display_w: req.display_w,
+            request_display_h: req.display_h,
+            request_full_equivalent_w: req.full_equivalent_w,
+            request_quality: req.quality,
+            request_max_tex_side: req.max_tex_side,
+            worker: worker.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -148,6 +239,7 @@ pub struct ViewerLoadRequest {
     pub page_right: Option<u32>,
     pub display_w: u32,
     pub display_h: u32,
+    pub full_equivalent_w: u32,
     pub quality: ViewerQuality,
     pub max_tex_side: u32,
     pub frame_cache_cap: usize,
@@ -164,11 +256,18 @@ pub struct ViewerLoader {
     background_shards: Vec<Arc<SharedQueue>>,
     spad_next_shared: Arc<SharedQueue>,
     spad_prev_shared: Arc<SharedQueue>,
-    background_worker_count: usize,
+    pub(crate) background_worker_count: usize,
+    interactive_result_tx: mpsc::Sender<ViewerResult>,
     interactive_result_rx: Mutex<mpsc::Receiver<ViewerResult>>,
     background_result_rx: Mutex<mpsc::Receiver<ViewerResult>>,
+    background_result_tx: mpsc::Sender<ViewerResult>,
+    background_wake: RepaintNotifier,
+    background_wake_rx: Mutex<mpsc::Receiver<()>>,
+    spad_next_result_tx: mpsc::Sender<ViewerResult>,
     spad_next_result_rx: Mutex<mpsc::Receiver<ViewerResult>>,
+    spad_prev_result_tx: mpsc::Sender<ViewerResult>,
     spad_prev_result_rx: Mutex<mpsc::Receiver<ViewerResult>>,
+    repaint: RepaintNotifier,
     next_id: AtomicU64,
 }
 
@@ -213,11 +312,13 @@ impl ViewerLoader {
         let background_worker_count = background_worker_count.max(1);
         let interactive_even_shared = Arc::new(SharedQueue {
             pending: Mutex::new(None),
+            animation_stream_prune_generation: AtomicU64::new(0),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
         let interactive_odd_shared = Arc::new(SharedQueue {
             pending: Mutex::new(None),
+            animation_stream_prune_generation: AtomicU64::new(0),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
@@ -225,6 +326,7 @@ impl ViewerLoader {
             .map(|_| {
                 Arc::new(SharedQueue {
                     pending: Mutex::new(None),
+                    animation_stream_prune_generation: AtomicU64::new(0),
                     condvar: Condvar::new(),
                     shutdown: AtomicBool::new(false),
                 })
@@ -232,16 +334,22 @@ impl ViewerLoader {
             .collect();
         let spad_next_shared = Arc::new(SharedQueue {
             pending: Mutex::new(None),
+            animation_stream_prune_generation: AtomicU64::new(0),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
         let spad_prev_shared = Arc::new(SharedQueue {
             pending: Mutex::new(None),
+            animation_stream_prune_generation: AtomicU64::new(0),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
         });
         let (interactive_result_tx, interactive_result_rx) = mpsc::channel();
         let (background_result_tx, background_result_rx) = mpsc::channel();
+        let (background_wake_tx, background_wake_rx) = mpsc::sync_channel(1);
+        let background_wake = RepaintNotifier::new(move || {
+            let _ = background_wake_tx.try_send(());
+        });
         let (spad_next_result_tx, spad_next_result_rx) = mpsc::channel();
         let (spad_prev_result_tx, spad_prev_result_rx) = mpsc::channel();
         let mut started_queues: Vec<Arc<SharedQueue>> = Vec::new();
@@ -296,7 +404,7 @@ impl ViewerLoader {
             let background_shared = Arc::clone(background_shared);
             let background_shared_for_thread = Arc::clone(&background_shared);
             let result_tx_bg = background_result_tx.clone();
-            let repaint_bg = repaint.clone();
+            let repaint_bg = background_wake.clone();
             let worker_name = format!("background-{}", shard_idx);
             let thread_name = format!("viewer-loader-{worker_name}");
             if let Err(e) = thread::Builder::new().name(thread_name).spawn(move || {
@@ -319,12 +427,13 @@ impl ViewerLoader {
 
         let spad_next_shared2 = Arc::clone(&spad_next_shared);
         let repaint_spad_next = repaint.clone();
+        let spad_next_worker_tx = spad_next_result_tx.clone();
         if let Err(e) = thread::Builder::new()
             .name("viewer-loader-spad-next".into())
             .spawn(move || {
                 worker_loop(
                     spad_next_shared2,
-                    spad_next_result_tx,
+                    spad_next_worker_tx,
                     repaint_spad_next,
                     "spad-next".to_string(),
                     false,
@@ -341,12 +450,13 @@ impl ViewerLoader {
 
         let spad_prev_shared2 = Arc::clone(&spad_prev_shared);
         let repaint_spad_prev = repaint.clone();
+        let spad_prev_worker_tx = spad_prev_result_tx.clone();
         if let Err(e) = thread::Builder::new()
             .name("viewer-loader-spad-prev".into())
             .spawn(move || {
                 worker_loop(
                     spad_prev_shared2,
-                    spad_prev_result_tx,
+                    spad_prev_worker_tx,
                     repaint_spad_prev,
                     "spad-prev".to_string(),
                     false,
@@ -368,10 +478,17 @@ impl ViewerLoader {
             spad_next_shared,
             spad_prev_shared,
             background_worker_count,
+            interactive_result_tx,
             interactive_result_rx: Mutex::new(interactive_result_rx),
             background_result_rx: Mutex::new(background_result_rx),
+            background_result_tx,
+            background_wake,
+            background_wake_rx: Mutex::new(background_wake_rx),
+            spad_next_result_tx,
             spad_next_result_rx: Mutex::new(spad_next_result_rx),
+            spad_prev_result_tx,
             spad_prev_result_rx: Mutex::new(spad_prev_result_rx),
+            repaint,
             next_id: AtomicU64::new(1),
         })
     }
@@ -387,10 +504,14 @@ impl ViewerLoader {
         self.enqueue(req)
     }
 
-    pub fn send_animation_stream_start(&self, request: ViewerLoadRequest) -> u64 {
+    pub fn send_animation_stream_start(
+        &self,
+        request: ViewerLoadRequest,
+        mode: AnimationStartMode,
+    ) -> u64 {
         let req = Self::build_request(
             request,
-            ViewerRequestKind::AnimationStreamStart,
+            ViewerRequestKind::AnimationStreamStart(mode),
             self.next_id.fetch_add(1, Ordering::Relaxed),
         );
         self.enqueue(req)
@@ -406,20 +527,15 @@ impl ViewerLoader {
     }
 
     /// Interactive worker-local animation streams are invalid across navigation.
-    /// This is intentionally fire-and-forget and targets both replaceable queues.
+    /// Pruning is a control generation, never a request-slot replacement.
     pub fn send_animation_stream_prune(&self, nav_id: u64, view_idx: u32) {
-        let even = Self::build_animation_stream_prune_request(
-            self.next_id.fetch_add(1, Ordering::Relaxed),
+        self.interactive_even_shared.prune_animation_streams(nav_id);
+        self.interactive_odd_shared.prune_animation_streams(nav_id);
+        tracing::trace!(
+            "[viewer-animation-stream-prune] nav_id={} view={} workers=interactive-even,interactive-odd",
             nav_id,
-            view_idx,
+            view_idx
         );
-        let odd = Self::build_animation_stream_prune_request(
-            self.next_id.fetch_add(1, Ordering::Relaxed),
-            nav_id,
-            view_idx,
-        );
-        self.enqueue_to_shared(even, &self.interactive_even_shared);
-        self.enqueue_to_shared(odd, &self.interactive_odd_shared);
     }
 
     pub fn send_spad_next_request(&self, request: ViewerLoadRequest) -> u64 {
@@ -428,7 +544,12 @@ impl ViewerLoader {
             ViewerRequestKind::Display,
             self.next_id.fetch_add(1, Ordering::Relaxed),
         );
-        self.enqueue_to_shared(req, &self.spad_next_shared)
+        self.enqueue_to_shared(
+            req,
+            &self.spad_next_shared,
+            &self.spad_next_result_tx,
+            &self.repaint,
+        )
     }
 
     pub fn send_spad_prev_request(&self, request: ViewerLoadRequest) -> u64 {
@@ -437,7 +558,12 @@ impl ViewerLoader {
             ViewerRequestKind::Display,
             self.next_id.fetch_add(1, Ordering::Relaxed),
         );
-        self.enqueue_to_shared(req, &self.spad_prev_shared)
+        self.enqueue_to_shared(
+            req,
+            &self.spad_prev_shared,
+            &self.spad_prev_result_tx,
+            &self.repaint,
+        )
     }
 
     fn build_request(
@@ -452,6 +578,7 @@ impl ViewerLoader {
             page_right: request.page_right,
             display_w: request.display_w,
             display_h: request.display_h,
+            full_equivalent_w: request.full_equivalent_w,
             quality: request.quality,
             max_tex_side: request.max_tex_side,
             frame_cache_cap: request.frame_cache_cap,
@@ -463,29 +590,10 @@ impl ViewerLoader {
         }
     }
 
-    fn build_animation_stream_prune_request(id: u64, nav_id: u64, view_idx: u32) -> ViewerRequest {
-        ViewerRequest {
-            id,
-            path: Arc::from(Path::new("")),
-            page_left: None,
-            page_right: None,
-            display_w: 0,
-            display_h: 0,
-            quality: ViewerQuality::default(),
-            max_tex_side: 0,
-            frame_cache_cap: 1,
-            kind: ViewerRequestKind::AnimationStreamPrune,
-            view_idx,
-            enqueued_at: Instant::now(),
-            nav_id,
-            interactive: true,
-        }
-    }
-
     fn enqueue(&self, req: ViewerRequest) -> u64 {
         let page = req.page_left.or(req.page_right).unwrap_or(0);
         let shared = if req.interactive {
-            if page % 2 == 0 {
+            if page.is_multiple_of(2) {
                 &self.interactive_even_shared
             } else {
                 &self.interactive_odd_shared
@@ -493,20 +601,44 @@ impl ViewerLoader {
         } else {
             &self.background_shards[page as usize % self.background_worker_count]
         };
-        self.enqueue_to_shared(req, shared)
+        let (result_tx, wake) = if req.interactive {
+            (&self.interactive_result_tx, &self.repaint)
+        } else {
+            (&self.background_result_tx, &self.background_wake)
+        };
+        self.enqueue_to_shared(req, shared, result_tx, wake)
     }
 
-    fn enqueue_to_shared(&self, req: ViewerRequest, shared: &Arc<SharedQueue>) -> u64 {
+    fn enqueue_to_shared(
+        &self,
+        req: ViewerRequest,
+        shared: &Arc<SharedQueue>,
+        result_tx: &mpsc::Sender<ViewerResult>,
+        wake: &RepaintNotifier,
+    ) -> u64 {
         let id = req.id;
-        {
+        let replaced = {
             let mut guard = match shared.pending.lock() {
                 Ok(g) => g,
                 Err(_) => {
                     tracing::error!("viewer_loader pending mutex poisoned");
+                    if result_tx
+                        .send(ViewerResult::cancelled(&req, "queue-poisoned"))
+                        .is_ok()
+                    {
+                        wake.request_repaint();
+                    }
                     return id;
                 }
             };
-            *guard = Some(req);
+            (*guard).replace(req)
+        };
+        if let Some(replaced) = replaced
+            && result_tx
+                .send(ViewerResult::cancelled(&replaced, "queue-overwrite"))
+                .is_ok()
+        {
+            wake.request_repaint();
         }
         shared.condvar.notify_one();
         id
@@ -531,6 +663,16 @@ impl ViewerLoader {
                 None
             }
         }
+    }
+
+    pub(crate) fn wake_background_manager(&self) {
+        self.background_wake.request_repaint();
+    }
+
+    pub(crate) fn wait_background_event(&self) -> bool {
+        self.background_wake_rx
+            .lock()
+            .is_ok_and(|rx| rx.recv().is_ok())
     }
 
     pub fn try_recv_spad_next(&self) -> Option<ViewerResult> {
@@ -571,11 +713,21 @@ impl ViewerLoader {
 
 struct SharedQueue {
     pending: Mutex<Option<ViewerRequest>>,
+    animation_stream_prune_generation: AtomicU64,
     condvar: Condvar,
     shutdown: AtomicBool,
 }
 
 impl SharedQueue {
+    fn prune_animation_streams(&self, nav_id: u64) {
+        self.animation_stream_prune_generation
+            .fetch_max(nav_id, Ordering::AcqRel);
+        // Pair the wake with the mutex used by the worker's condvar wait so
+        // a prune cannot be lost between checking the generation and sleeping.
+        let _pending = self.pending.lock().ok();
+        self.condvar.notify_one();
+    }
+
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.condvar.notify_all();
@@ -587,11 +739,12 @@ impl SharedQueue {
 }
 
 /// キャッシュキー: (page_n, display_w, display_h, quality)
-type PageKey = (u32, u32, u32, ViewerQuality, ViewerFrameStage);
+type PageKey = (u32, u32, u32, ViewerQuality, u32, u32, ViewerFrameStage);
 
 /// BookReader を再利用するためのキャッシュエントリ。
 struct CachedReader {
     path: PathBuf,
+    source_revision: Option<SourceRevision>,
     reader: Box<dyn crate::infra::archive::BookReader>,
 
     /// プローブで解凍済みのバイト列キャッシュ: (page_n, bytes)。
@@ -618,13 +771,15 @@ struct CachedAnimationStream {
 
 struct CachedFrame {
     frames: Arc<Vec<img::FrameData>>,
+    content_identity: Option<BgraContentIdentity>,
     logical_orig_w: u32,
     logical_orig_h: u32,
+    animation_ready: bool,
 }
 
 const FAILED_PAGE_TEXT: &str = "PAGE LOAD FAILED";
-const FAILED_PAGE_BG_RGBA: [u8; 4] = [224, 224, 224, 255];
-const FAILED_PAGE_FG_RGBA: [u8; 4] = [80, 80, 80, 255];
+const FAILED_PAGE_BG_BGRA: [u8; 4] = [224, 224, 224, 255];
+const FAILED_PAGE_FG_BGRA: [u8; 4] = [80, 80, 80, 255];
 const FAILED_PAGE_FONT_W: u32 = 5;
 const FAILED_PAGE_FONT_H: u32 = 7;
 // 文字サイズはページ高さの約 1/2 まで下げる目安。
@@ -655,7 +810,7 @@ fn worker_loop(
 
     loop {
         // リクエストが届くまで待機（Condvar）
-        let req: ViewerRequest = {
+        let req: Option<ViewerRequest> = {
             let mut guard = match shared.pending.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -665,10 +820,18 @@ fn worker_loop(
             };
             loop {
                 if let Some(r) = guard.take() {
-                    break r;
+                    break Some(r);
                 }
                 if shared.is_shutdown() {
                     return;
+                }
+                if cache.as_ref().is_some_and(|cached| {
+                    shared
+                        .animation_stream_prune_generation
+                        .load(Ordering::Acquire)
+                        > cached.animation_stream_generation
+                }) {
+                    break None;
                 }
                 guard = match shared.condvar.wait(guard) {
                     Ok(g) => g,
@@ -679,26 +842,15 @@ fn worker_loop(
                 };
             }
         };
-        if req.kind == ViewerRequestKind::AnimationStreamPrune {
-            if let Some(cached) = cache.as_mut() {
-                if req.nav_id > cached.animation_stream_generation {
-                    cached.animation_stream_generation = req.nav_id;
-                    cached.animation_streams.clear();
-                }
-            }
-            tracing::trace!(
-                "[viewer-animation-stream-prune] nav_id={} req={} view={} worker={}",
-                req.nav_id,
-                req.id,
-                req.view_idx,
-                worker_name
-            );
+        let Some(req) = req else {
+            apply_animation_stream_prune(&mut cache, &shared);
             continue;
-        }
+        };
+        apply_animation_stream_prune(&mut cache, &shared);
         if req.interactive
             && matches!(
                 req.kind,
-                ViewerRequestKind::AnimationStreamStart | ViewerRequestKind::AnimationStreamFill
+                ViewerRequestKind::AnimationStreamStart(_) | ViewerRequestKind::AnimationStreamFill
             )
             && cache
                 .as_ref()
@@ -711,6 +863,10 @@ fn worker_loop(
                 req.view_idx,
                 worker_name
             );
+            let cancelled = ViewerResult::cancelled(&req, &worker_name);
+            if result_tx.send(cancelled).is_ok() {
+                repaint.request_repaint();
+            }
             continue;
         }
         if check_superseded {
@@ -723,30 +879,36 @@ fn worker_loop(
                     Err(_) => None,
                 }
             };
-            if let Some((latest_req, latest_nav_id, latest_view)) = superseded {
-                if latest_req != req.id {
-                    let queue_wait_ms = Instant::now()
-                        .saturating_duration_since(req.enqueued_at)
-                        .as_millis();
-                    tracing::trace!(
-                        "[viewer-request-skip] nav_id={} req={} view={} reason=superseded_before_decode latest_nav_id={} latest_view={} latest_req={} req_kind={:?} interactive={} queue_wait_ms={} worker={}",
-                        req.nav_id,
-                        req.id,
-                        req.view_idx,
-                        latest_nav_id,
-                        latest_view,
-                        latest_req,
-                        req.kind,
-                        if req.interactive {
-                            "interactive"
-                        } else {
-                            "background"
-                        },
-                        queue_wait_ms,
-                        worker_name
-                    );
-                    continue;
+            if let Some((latest_req, latest_nav_id, latest_view)) = superseded
+                && latest_req != req.id
+            {
+                let queue_wait_ms = Instant::now()
+                    .saturating_duration_since(req.enqueued_at)
+                    .as_millis();
+                tracing::trace!(
+                    "[viewer-request-skip] nav_id={} req={} view={} reason=superseded_before_decode latest_nav_id={} latest_view={} latest_req={} req_kind={:?} interactive={} queue_wait_ms={} worker={}",
+                    req.nav_id,
+                    req.id,
+                    req.view_idx,
+                    latest_nav_id,
+                    latest_view,
+                    latest_req,
+                    req.kind,
+                    if req.interactive {
+                        "interactive"
+                    } else {
+                        "background"
+                    },
+                    queue_wait_ms,
+                    worker_name
+                );
+                if req.interactive {
+                    let cancelled = ViewerResult::cancelled(&req, &worker_name);
+                    if result_tx.send(cancelled).is_ok() {
+                        repaint.request_repaint();
+                    }
                 }
+                continue;
             }
         }
         tracing::trace!(
@@ -781,6 +943,18 @@ fn worker_loop(
     }
 }
 
+fn apply_animation_stream_prune(cache: &mut Option<CachedReader>, shared: &SharedQueue) {
+    if let Some(cached) = cache.as_mut() {
+        let prune_generation = shared
+            .animation_stream_prune_generation
+            .load(Ordering::Acquire);
+        if prune_generation > cached.animation_stream_generation {
+            cached.animation_stream_generation = prune_generation;
+            cached.animation_streams.clear();
+        }
+    }
+}
+
 fn process_request(
     req: &ViewerRequest,
     cache: &mut Option<CachedReader>,
@@ -803,23 +977,30 @@ fn process_request(
         },
         worker_name
     );
-    if !req.interactive {
-        if let Some(page) = req.page_left.or(req.page_right) {
-            let shard = if page % 2 == 0 { "even" } else { "odd" };
-            tracing::trace!(
-                "[prefetch-page-start] req={} page={} shard={} view={}",
-                req.id,
-                page,
-                shard,
-                req.view_idx
-            );
-        }
+    if !req.interactive
+        && let Some(page) = req.page_left.or(req.page_right)
+    {
+        tracing::trace!(
+            "[prefetch-page-start] req={} page={} shard={} view={}",
+            req.id,
+            page,
+            worker_name,
+            req.view_idx
+        );
     }
     // ── ZipReader キャッシュ確認 ─────────────────────────────────────────────
-    let reader_ok = cache
-        .as_ref()
-        .map(|c| c.path.as_path() == req.path.as_ref())
-        .unwrap_or(false);
+    let source_revision = || {
+        let metadata = std::fs::metadata(&req.path).ok()?;
+        Some(SourceRevision::from_file_state(
+            metadata.len(),
+            metadata.modified().ok(),
+        ))
+    };
+    let reader_ok = cache.as_ref().is_some_and(|cached| {
+        cached.path.as_path() == req.path.as_ref()
+            && (!matches!(req.kind, ViewerRequestKind::AnimationStreamStart(_))
+                || cached.source_revision == source_revision())
+    });
 
     if !reader_ok {
         let open_started = Instant::now();
@@ -832,6 +1013,7 @@ fn process_request(
                 );
                 *cache = Some(CachedReader {
                     path: req.path.as_ref().to_owned(),
+                    source_revision: source_revision(),
                     reader: r,
                     raw_cache: None,
                     frame_cache: LruCache::new(
@@ -844,18 +1026,26 @@ fn process_request(
             Err(e) => {
                 tracing::error!("viewer_loader: open_book_reader: {e:#}");
                 return ViewerResult {
+                    request_kind: req.kind,
                     request_id: req.id,
                     left: None,
+                    left_content_identity: None,
                     right: None,
+                    right_content_identity: None,
                     page_count: 0,
                     left_orig_w: 0,
                     left_orig_h: 0,
                     right_orig_w: 0,
                     right_orig_h: 0,
                     error: Some(format!("{e:#}")),
+                    animation_stream_failure: (req.kind != ViewerRequestKind::Display)
+                        .then(|| AnimationStreamFailure::from_source_error(&e)),
+                    cancelled: false,
                     kind: ViewerResultKind::Display,
                     left_is_animation_stream: false,
                     right_is_animation_stream: false,
+                    left_is_animation_ready: false,
+                    right_is_animation_ready: false,
                     left_stream_exhausted: false,
                     right_stream_exhausted: false,
                     queue_wait_ms,
@@ -866,6 +1056,7 @@ fn process_request(
                     page_right: req.page_right,
                     request_display_w: req.display_w,
                     request_display_h: req.display_h,
+                    request_full_equivalent_w: req.full_equivalent_w,
                     request_quality: req.quality,
                     request_max_tex_side: req.max_tex_side,
                     worker: worker_name.to_owned(),
@@ -876,18 +1067,25 @@ fn process_request(
 
     let Some(cache_ref) = cache.as_ref() else {
         return ViewerResult {
+            request_kind: req.kind,
             request_id: req.id,
             left: None,
+            left_content_identity: None,
             right: None,
+            right_content_identity: None,
             page_count: 0,
             left_orig_w: 0,
             left_orig_h: 0,
             right_orig_w: 0,
             right_orig_h: 0,
             error: Some("viewer cache unavailable".to_owned()),
+            animation_stream_failure: None,
+            cancelled: false,
             kind: ViewerResultKind::Display,
             left_is_animation_stream: false,
             right_is_animation_stream: false,
+            left_is_animation_ready: false,
+            right_is_animation_ready: false,
             left_stream_exhausted: false,
             right_stream_exhausted: false,
             queue_wait_ms,
@@ -898,6 +1096,7 @@ fn process_request(
             page_right: req.page_right,
             request_display_w: req.display_w,
             request_display_h: req.display_h,
+            request_full_equivalent_w: req.full_equivalent_w,
             request_quality: req.quality,
             request_max_tex_side: req.max_tex_side,
             worker: worker_name.to_owned(),
@@ -927,7 +1126,7 @@ fn process_request(
         if req.interactive
             && matches!(
                 req.kind,
-                ViewerRequestKind::AnimationStreamStart | ViewerRequestKind::AnimationStreamFill
+                ViewerRequestKind::AnimationStreamStart(_) | ViewerRequestKind::AnimationStreamFill
             )
         {
             if req.nav_id > cached.animation_stream_generation {
@@ -938,18 +1137,25 @@ fn process_request(
     }
 
     let mut result = ViewerResult {
+        request_kind: req.kind,
         request_id: req.id,
         left: None,
+        left_content_identity: None,
         right: None,
+        right_content_identity: None,
         page_count,
         left_orig_w: 0,
         left_orig_h: 0,
         right_orig_w: 0,
         right_orig_h: 0,
         error: None,
+        animation_stream_failure: None,
+        cancelled: false,
         kind: ViewerResultKind::Display,
         left_is_animation_stream: false,
         right_is_animation_stream: false,
+        left_is_animation_ready: false,
+        right_is_animation_ready: false,
         left_stream_exhausted: false,
         right_stream_exhausted: false,
         queue_wait_ms,
@@ -960,6 +1166,7 @@ fn process_request(
         page_right: req.page_right,
         request_display_w: req.display_w,
         request_display_h: req.display_h,
+        request_full_equivalent_w: req.full_equivalent_w,
         request_quality: req.quality,
         request_max_tex_side: req.max_tex_side,
         worker: worker_name.to_owned(),
@@ -967,7 +1174,7 @@ fn process_request(
 
     if matches!(
         req.kind,
-        ViewerRequestKind::AnimationStreamStart | ViewerRequestKind::AnimationStreamFill
+        ViewerRequestKind::AnimationStreamStart(_) | ViewerRequestKind::AnimationStreamFill
     ) {
         match cache.as_mut() {
             Some(cached) => process_animation_stream_request(req, cached, result),
@@ -977,110 +1184,145 @@ fn process_request(
             }
         }
     } else {
-        // ── 表示デコード（animated image は初回から stream 開始） ───────────
+        process_display_request(req, cache, worker_name, req_started, result)
+    }
+}
 
-        if let Some(pn) = req.page_left.filter(|pn| *pn < page_count) {
-            let Some(cached) = cache.as_mut() else {
-                result.error = Some("viewer cache unavailable".to_owned());
-                return result;
-            };
-            match get_display_page_or_failed(
-                cached,
-                pn,
-                req.display_w,
-                req.display_h,
-                req.quality,
-                req.max_tex_side,
-                req.interactive,
-            ) {
-                Ok(PageLoadOutcome {
-                    page: DisplayPage::Static(page),
-                }) => {
-                    result.left_orig_w = page.orig_w;
-                    result.left_orig_h = page.orig_h;
-                    result.left = Some(page.frames);
-                    result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
-                }
-                Ok(PageLoadOutcome {
-                    page: DisplayPage::AnimationStream(page),
-                }) => {
-                    result.left_orig_w = page.orig_w;
-                    result.left_orig_h = page.orig_h;
-                    result.left = Some(page.frames);
-                    result.left_is_animation_stream = true;
-                    result.left_stream_exhausted = page.exhausted;
-                }
-                Err(e) => {
-                    tracing::error!("viewer_loader: decode page {pn}: {e:#}");
+fn process_display_request(
+    req: &ViewerRequest,
+    cache: &mut Option<CachedReader>,
+    worker_name: &str,
+    req_started: Instant,
+    mut result: ViewerResult,
+) -> ViewerResult {
+    let page_count = result.page_count;
+    // ── 表示デコード（animated image は初回から stream 開始） ───────────
+
+    if let Some(pn) = req.page_left.filter(|pn| *pn < page_count) {
+        let Some(cached) = cache.as_mut() else {
+            result.error = Some("viewer cache unavailable".to_owned());
+            return result;
+        };
+        match get_display_page_or_failed(
+            cached,
+            pn,
+            req.display_w,
+            req.display_h,
+            req.quality,
+            req.max_tex_side,
+            req.full_equivalent_w,
+            req.interactive,
+        ) {
+            Ok(PageLoadOutcome {
+                page: DisplayPage::Static(page),
+            }) => {
+                result.left_orig_w = page.orig_w;
+                result.left_orig_h = page.orig_h;
+                result.left_content_identity = page.content_identity;
+                result.left = Some(page.frames);
+                result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
+            }
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimatedReady(page),
+            }) => {
+                result.left_orig_w = page.orig_w;
+                result.left_orig_h = page.orig_h;
+                result.left_content_identity = page.content_identity;
+                result.left = Some(page.frames);
+                result.left_is_animation_ready = true;
+                result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
+            }
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimationStream(page),
+            }) => {
+                result.left_orig_w = page.orig_w;
+                result.left_orig_h = page.orig_h;
+                result.left = Some(page.frames);
+                result.left_is_animation_stream = true;
+                result.left_stream_exhausted = page.exhausted;
+            }
+            Err(e) => {
+                tracing::error!("viewer_loader: decode page {pn}: {e:#}");
+                result.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    if let Some(pn) = req.page_right.filter(|pn| *pn < page_count) {
+        let Some(cached) = cache.as_mut() else {
+            result.error = Some("viewer cache unavailable".to_owned());
+            return result;
+        };
+        match get_display_page_or_failed(
+            cached,
+            pn,
+            req.display_w,
+            req.display_h,
+            req.quality,
+            req.max_tex_side,
+            req.full_equivalent_w,
+            req.interactive,
+        ) {
+            Ok(PageLoadOutcome {
+                page: DisplayPage::Static(page),
+            }) => {
+                result.right_orig_w = page.orig_w;
+                result.right_orig_h = page.orig_h;
+                result.right_content_identity = page.content_identity;
+                result.right = Some(page.frames);
+                result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
+            }
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimatedReady(page),
+            }) => {
+                result.right_orig_w = page.orig_w;
+                result.right_orig_h = page.orig_h;
+                result.right_content_identity = page.content_identity;
+                result.right = Some(page.frames);
+                result.right_is_animation_ready = true;
+                result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
+            }
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimationStream(page),
+            }) => {
+                result.right_orig_w = page.orig_w;
+                result.right_orig_h = page.orig_h;
+                result.right = Some(page.frames);
+                result.right_is_animation_stream = true;
+                result.right_stream_exhausted = page.exhausted;
+            }
+            Err(e) => {
+                tracing::error!("viewer_loader: decode page {pn}: {e:#}");
+                if result.error.is_none() {
                     result.error = Some(format!("{e:#}"));
                 }
             }
         }
-
-        if let Some(pn) = req.page_right.filter(|pn| *pn < page_count) {
-            let Some(cached) = cache.as_mut() else {
-                result.error = Some("viewer cache unavailable".to_owned());
-                return result;
-            };
-            match get_display_page_or_failed(
-                cached,
-                pn,
-                req.display_w,
-                req.display_h,
-                req.quality,
-                req.max_tex_side,
-                req.interactive,
-            ) {
-                Ok(PageLoadOutcome {
-                    page: DisplayPage::Static(page),
-                }) => {
-                    result.right_orig_w = page.orig_w;
-                    result.right_orig_h = page.orig_h;
-                    result.right = Some(page.frames);
-                    result.decode_ms = result.decode_ms.saturating_add(page.decode_ms);
-                }
-                Ok(PageLoadOutcome {
-                    page: DisplayPage::AnimationStream(page),
-                }) => {
-                    result.right_orig_w = page.orig_w;
-                    result.right_orig_h = page.orig_h;
-                    result.right = Some(page.frames);
-                    result.right_is_animation_stream = true;
-                    result.right_stream_exhausted = page.exhausted;
-                }
-                Err(e) => {
-                    tracing::error!("viewer_loader: decode page {pn}: {e:#}");
-                    if result.error.is_none() {
-                        result.error = Some(format!("{e:#}"));
-                    }
-                }
-            }
-        }
-
-        tracing::trace!(
-            request_id = req.id,
-            spread = req.page_right.is_some(),
-            elapsed_ms = req_started.elapsed().as_millis(),
-            "viewer_loader: request timing"
-        );
-        let result_pages = u8::from(result.left.is_some()) + u8::from(result.right.is_some());
-        tracing::trace!(
-            "[viewer-worker-done] nav_id={} req={} view={} decode_ms={} result_pages={} kind={} worker={}",
-            req.nav_id,
-            req.id,
-            req.view_idx,
-            result.decode_ms,
-            result_pages,
-            if req.interactive {
-                "interactive"
-            } else {
-                "background"
-            },
-            worker_name
-        );
-        result.kind = ViewerResultKind::Display;
-        result
     }
+
+    tracing::trace!(
+        request_id = req.id,
+        spread = req.page_right.is_some(),
+        elapsed_ms = req_started.elapsed().as_millis(),
+        "viewer_loader: request timing"
+    );
+    let result_pages = u8::from(result.left.is_some()) + u8::from(result.right.is_some());
+    tracing::trace!(
+        "[viewer-worker-done] nav_id={} req={} view={} decode_ms={} result_pages={} kind={} worker={}",
+        req.nav_id,
+        req.id,
+        req.view_idx,
+        result.decode_ms,
+        result_pages,
+        if req.interactive {
+            "interactive"
+        } else {
+            "background"
+        },
+        worker_name
+    );
+    result.kind = ViewerResultKind::Display;
+    result
 }
 
 fn shutdown_started_queues(queues: &[Arc<SharedQueue>]) {
@@ -1114,6 +1356,7 @@ fn process_animation_stream_request(
             req.quality,
             req.kind,
             req.max_tex_side,
+            req.full_equivalent_w,
         ) {
             Ok(PageLoadOutcome {
                 page: DisplayPage::AnimationStream(chunk),
@@ -1122,17 +1365,31 @@ fn process_animation_stream_request(
                 result.left_orig_w = chunk.orig_w;
                 result.left_orig_h = chunk.orig_h;
                 result.left = Some(chunk.frames);
+                result.left_is_animation_stream = true;
             }
             Ok(PageLoadOutcome {
                 page: DisplayPage::Static(page),
             }) => {
                 result.left_orig_w = page.orig_w;
                 result.left_orig_h = page.orig_h;
+                result.left_content_identity = page.content_identity;
                 result.left = Some(page.frames);
             }
-            Err(e) => {
-                tracing::error!("viewer_loader: animation stream left page {pn}: {e:#}");
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimatedReady(page),
+            }) => {
+                result.left_orig_w = page.orig_w;
+                result.left_orig_h = page.orig_h;
+                result.left_content_identity = page.content_identity;
+                result.left = Some(page.frames);
+                result.left_is_animation_ready = true;
+            }
+            Err((failure, e)) => {
+                if failure != AnimationStreamFailure::RestartRequired {
+                    tracing::error!("viewer_loader: animation stream left page {pn}: {e:#}");
+                }
                 result.error = Some(format!("{e:#}"));
+                result.animation_stream_failure = Some(failure);
             }
         }
     }
@@ -1146,6 +1403,7 @@ fn process_animation_stream_request(
             req.quality,
             req.kind,
             req.max_tex_side,
+            req.full_equivalent_w,
         ) {
             Ok(PageLoadOutcome {
                 page: DisplayPage::AnimationStream(chunk),
@@ -1154,18 +1412,32 @@ fn process_animation_stream_request(
                 result.right_orig_w = chunk.orig_w;
                 result.right_orig_h = chunk.orig_h;
                 result.right = Some(chunk.frames);
+                result.right_is_animation_stream = true;
             }
             Ok(PageLoadOutcome {
                 page: DisplayPage::Static(page),
             }) => {
                 result.right_orig_w = page.orig_w;
                 result.right_orig_h = page.orig_h;
+                result.right_content_identity = page.content_identity;
                 result.right = Some(page.frames);
             }
-            Err(e) => {
-                tracing::error!("viewer_loader: animation stream right page {pn}: {e:#}");
+            Ok(PageLoadOutcome {
+                page: DisplayPage::AnimatedReady(page),
+            }) => {
+                result.right_orig_w = page.orig_w;
+                result.right_orig_h = page.orig_h;
+                result.right_content_identity = page.content_identity;
+                result.right = Some(page.frames);
+                result.right_is_animation_ready = true;
+            }
+            Err((failure, e)) => {
+                if failure != AnimationStreamFailure::RestartRequired {
+                    tracing::error!("viewer_loader: animation stream right page {pn}: {e:#}");
+                }
                 if result.error.is_none() {
                     result.error = Some(format!("{e:#}"));
+                    result.animation_stream_failure = Some(failure);
                 }
             }
         }
@@ -1182,6 +1454,7 @@ struct AnimationStreamChunkPage {
     orig_h: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_display_page(
     cached: &mut CachedReader,
     pn: u32,
@@ -1189,9 +1462,22 @@ fn get_display_page(
     display_h: u32,
     quality: ViewerQuality,
     max_tex_side: u32,
+    full_equivalent_w: u32,
     interactive: bool,
 ) -> anyhow::Result<DisplayPage> {
-    let full_key = (pn, display_w, display_h, quality, ViewerFrameStage::Full);
+    let full_key = (
+        pn,
+        display_w,
+        display_h,
+        quality,
+        max_tex_side,
+        if quality == ViewerQuality::Speed {
+            full_equivalent_w
+        } else {
+            0
+        },
+        ViewerFrameStage::Full,
+    );
     if let Some(cached_frame) = cached.frame_cache.get(&full_key) {
         tracing::trace!(
             "[viewer-worker-frame-cache] page={} hit=true display_w={} display_h={} quality={:?} stage=full",
@@ -1200,16 +1486,36 @@ fn get_display_page(
             display_h,
             quality
         );
-        return Ok(DisplayPage::Static(DecodedPage {
+        let page = DecodedPage {
             frames: Arc::clone(&cached_frame.frames),
+            content_identity: cached_frame.content_identity,
             orig_w: cached_frame.logical_orig_w,
             orig_h: cached_frame.logical_orig_h,
             decode_ms: 0,
-        }));
+        };
+        return Ok(if cached_frame.animation_ready {
+            DisplayPage::AnimatedReady(page)
+        } else {
+            DisplayPage::Static(page)
+        });
     }
 
     let raw_data = get_page_raw(cached, pn)?;
     let fmt = ImageFormatHint::from_magic(&raw_data.raw);
+    if matches!(fmt, ImageFormatHint::Png)
+        && img::is_animated_png_bytes(&raw_data.raw).unwrap_or(false)
+    {
+        return decode_apng_for_viewer(
+            cached,
+            pn,
+            raw_data.raw,
+            display_w,
+            display_h,
+            quality,
+            max_tex_side,
+            full_equivalent_w,
+        );
+    }
     let is_animated =
         img::is_animated_image_bytes(raw_data.raw.clone(), fmt.clone()).unwrap_or(false);
     if is_animated {
@@ -1229,11 +1535,74 @@ fn get_display_page(
         display_h,
         quality,
         max_tex_side,
+        full_equivalent_w,
         ViewerRequestKind::Display,
     )?;
     Ok(DisplayPage::Static(page))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_apng_for_viewer(
+    cached: &mut CachedReader,
+    pn: u32,
+    raw: Bytes,
+    display_w: u32,
+    display_h: u32,
+    quality: ViewerQuality,
+    max_tex_side: u32,
+    full_equivalent_w: u32,
+) -> anyhow::Result<DisplayPage> {
+    let started = Instant::now();
+    let decoded = img::decode_for_viewer_frames(
+        &raw,
+        ImageFormatHint::Png,
+        display_w,
+        display_h,
+        quality,
+        max_tex_side,
+        full_equivalent_w,
+    )?;
+    let decode_ms = started.elapsed().as_millis();
+    let frames = Arc::new(decoded.frames);
+    let animation_ready = frames.len() > 1;
+    let content_identity = (!animation_ready).then(|| frames_content_identity(frames.as_ref()));
+    cached.frame_cache.put(
+        (
+            pn,
+            display_w,
+            display_h,
+            quality,
+            max_tex_side,
+            if quality == ViewerQuality::Speed {
+                full_equivalent_w
+            } else {
+                0
+            },
+            ViewerFrameStage::Full,
+        ),
+        Arc::new(CachedFrame {
+            frames: Arc::clone(&frames),
+            content_identity,
+            logical_orig_w: decoded.orig_w,
+            logical_orig_h: decoded.orig_h,
+            animation_ready,
+        }),
+    );
+    let page = DecodedPage {
+        frames,
+        content_identity,
+        orig_w: decoded.orig_w,
+        orig_h: decoded.orig_h,
+        decode_ms,
+    };
+    Ok(if animation_ready {
+        DisplayPage::AnimatedReady(page)
+    } else {
+        DisplayPage::Static(page)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn get_display_page_or_failed(
     cached: &mut CachedReader,
     pn: u32,
@@ -1241,6 +1610,7 @@ fn get_display_page_or_failed(
     display_h: u32,
     quality: ViewerQuality,
     max_tex_side: u32,
+    full_equivalent_w: u32,
     interactive: bool,
 ) -> anyhow::Result<PageLoadOutcome> {
     match get_display_page(
@@ -1250,6 +1620,7 @@ fn get_display_page_or_failed(
         display_h,
         quality,
         max_tex_side,
+        full_equivalent_w,
         interactive,
     ) {
         Ok(page) => Ok(PageLoadOutcome { page }),
@@ -1257,7 +1628,13 @@ fn get_display_page_or_failed(
             tracing::warn!("viewer_loader: decode page {pn} failed, using synthetic page: {e:#}");
             Ok(PageLoadOutcome {
                 page: DisplayPage::Static(build_failed_decoded_page(
-                    cached, pn, display_w, display_h, quality,
+                    cached,
+                    pn,
+                    display_w,
+                    display_h,
+                    quality,
+                    max_tex_side,
+                    full_equivalent_w,
                 )),
             })
         }
@@ -1403,22 +1780,40 @@ fn get_animation_stream_chunk(
     pn: u32,
     kind: ViewerRequestKind,
     max_tex_side: u32,
-) -> anyhow::Result<AnimationStreamChunkPage> {
+) -> Result<Option<AnimationStreamChunkPage>, (AnimationStreamFailure, anyhow::Error)> {
     if kind == ViewerRequestKind::AnimationStreamFill {
-        if let Some(key) = find_animation_stream_key(cached, pn, max_tex_side) {
-            return read_animation_stream_chunk(cached, &key);
-        }
+        // A Fill must never return frames from the beginning of a new stream.
+        let key = find_animation_stream_key(cached, pn, max_tex_side).ok_or_else(|| {
+            (
+                AnimationStreamFailure::RestartRequired,
+                anyhow::anyhow!("animation stream missing"),
+            )
+        })?;
+        return read_animation_stream_chunk(cached, &key)
+            .map(Some)
+            .map_err(|error| (AnimationStreamFailure::Decode, error));
     }
+    let raw = get_page_raw(cached, pn)
+        .map_err(|error| (AnimationStreamFailure::from_source_error(&error), error))?
+        .raw;
+    let fmt = ImageFormatHint::from_magic(&raw);
+    if !img::is_animated_image_bytes(raw.clone(), fmt.clone())
+        .map_err(|error| (AnimationStreamFailure::Decode, error))?
     {
-        let raw = get_page_raw(cached, pn)?.raw;
-        let fmt = ImageFormatHint::from_magic(&raw);
-        if !img::is_animated_image_bytes(raw.clone(), fmt.clone()).unwrap_or(false) {
-            anyhow::bail!("requested animation stream for a static image");
-        }
-        start_animation_stream(cached, pn, raw, fmt, max_tex_side)
+        return Ok(None);
     }
+    let chunk = start_animation_stream(cached, pn, raw, fmt, max_tex_side)
+        .map_err(|error| (AnimationStreamFailure::Decode, error))?;
+    if chunk.frames.is_empty() {
+        return Err((
+            AnimationStreamFailure::Decode,
+            anyhow::anyhow!("animated image yielded no frames"),
+        ));
+    }
+    Ok(Some(chunk))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_animation_stream_chunk_or_failed(
     cached: &mut CachedReader,
     pn: u32,
@@ -1427,27 +1822,41 @@ fn get_animation_stream_chunk_or_failed(
     quality: ViewerQuality,
     kind: ViewerRequestKind,
     max_tex_side: u32,
-) -> anyhow::Result<PageLoadOutcome> {
+    full_equivalent_w: u32,
+) -> Result<PageLoadOutcome, (AnimationStreamFailure, anyhow::Error)> {
     match get_animation_stream_chunk(cached, pn, kind, max_tex_side) {
-        Ok(chunk) => Ok(PageLoadOutcome {
+        Ok(Some(chunk)) => Ok(PageLoadOutcome {
             page: DisplayPage::AnimationStream(chunk),
         }),
-        Err(e) => {
-            cached.animation_streams.retain(|(page, _), _| *page != pn);
+        Ok(None) => {
             tracing::warn!(
-                "viewer_loader: animation page {pn} failed, using synthetic page: {e:#}"
+                "viewer_loader: requested animation stream for static page {pn}, using synthetic page"
             );
             Ok(PageLoadOutcome {
                 page: DisplayPage::Static(build_failed_decoded_page(
-                    cached, pn, display_w, display_h, quality,
+                    cached,
+                    pn,
+                    display_w,
+                    display_h,
+                    quality,
+                    max_tex_side,
+                    full_equivalent_w,
                 )),
             })
+        }
+        Err(error) => {
+            cached.animation_streams.retain(|(page, _), _| *page != pn);
+            if error.0 != AnimationStreamFailure::RestartRequired {
+                tracing::warn!("viewer_loader: animation page {pn} failed: {:#}", error.1);
+            }
+            Err(error)
         }
     }
 }
 
 struct DecodedPage {
     frames: Arc<Vec<img::FrameData>>,
+    content_identity: Option<BgraContentIdentity>,
     orig_w: u32,
     orig_h: u32,
     decode_ms: u128,
@@ -1455,6 +1864,7 @@ struct DecodedPage {
 
 enum DisplayPage {
     Static(DecodedPage),
+    AnimatedReady(DecodedPage),
     AnimationStream(AnimationStreamChunkPage),
 }
 
@@ -1472,19 +1882,37 @@ fn build_failed_decoded_page(
     display_w: u32,
     display_h: u32,
     quality: ViewerQuality,
+    max_tex_side: u32,
+    full_equivalent_w: u32,
 ) -> DecodedPage {
     let spec = build_failed_page_spec(display_w, display_h);
+    let content_identity = Some(frames_content_identity(spec.frames.as_ref()));
     cached.frame_cache.put(
-        (pn, display_w, display_h, quality, ViewerFrameStage::Full),
+        (
+            pn,
+            display_w,
+            display_h,
+            quality,
+            max_tex_side,
+            if quality == ViewerQuality::Speed {
+                full_equivalent_w
+            } else {
+                0
+            },
+            ViewerFrameStage::Full,
+        ),
         Arc::new(CachedFrame {
             frames: Arc::clone(&spec.frames),
+            content_identity,
             logical_orig_w: spec.width,
             logical_orig_h: spec.height,
+            animation_ready: false,
         }),
     );
     cached.raw_cache = None;
     DecodedPage {
         frames: spec.frames,
+        content_identity,
         orig_w: spec.width,
         orig_h: spec.height,
         decode_ms: 0,
@@ -1495,8 +1923,8 @@ fn build_failed_page_spec(display_w: u32, display_h: u32) -> FailedPageSpec {
     let width = display_w.max(1);
     let height = display_h.max(1);
     let mut pixels = vec![0; width as usize * height as usize * 4];
-    for px in pixels.chunks_exact_mut(4) {
-        px.copy_from_slice(&FAILED_PAGE_BG_RGBA);
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&FAILED_PAGE_BG_BGRA);
     }
     draw_failed_page_label(&mut pixels, width, height);
     FailedPageSpec {
@@ -1504,7 +1932,8 @@ fn build_failed_page_spec(display_w: u32, display_h: u32) -> FailedPageSpec {
             image: img::DecodedImage {
                 width,
                 height,
-                pixels,
+                pixels: crate::domain::bgra8::Bgra8Pixels::from_bgra(pixels)
+                    .expect("failed page image allocates complete BGRA pixels"),
             },
             delay_ms: 0,
         }]),
@@ -1553,23 +1982,23 @@ fn draw_failed_page_glyph(
             }
             let px = x + col as u32 * scale;
             let py = y + row as u32 * scale;
-            fill_rect_rgba(
+            fill_rect_bgra(
                 pixels,
                 (width, height),
                 (px, py),
                 (scale, scale),
-                FAILED_PAGE_FG_RGBA,
+                FAILED_PAGE_FG_BGRA,
             );
         }
     }
 }
 
-fn fill_rect_rgba(
+fn fill_rect_bgra(
     pixels: &mut [u8],
     bounds: (u32, u32),
     origin: (u32, u32),
     size: (u32, u32),
-    rgba: [u8; 4],
+    bgra: [u8; 4],
 ) {
     let (width, height) = bounds;
     let (x, y) = origin;
@@ -1580,7 +2009,7 @@ fn fill_rect_rgba(
         for px in x..x_end {
             let offset = ((py as usize * width as usize) + px as usize) * 4;
             if let Some(dst) = pixels.get_mut(offset..offset + 4) {
-                dst.copy_from_slice(&rgba);
+                dst.copy_from_slice(&bgra);
             }
         }
     }
@@ -1607,6 +2036,7 @@ fn failed_page_glyph(ch: u8) -> [u8; FAILED_PAGE_FONT_H as usize] {
 /// 1. LRU フレームキャッシュをチェック → ヒットなら即返却（ZIP 解凍・デコードなし）
 /// 2. キャッシュミス: プローブキャッシュ(raw_cache)を優先使用し Deflate 二重展開を防ぐ
 /// 3. デコード結果を LRU に保存して次回ヒットに備える
+#[allow(clippy::too_many_arguments)]
 fn get_and_decode(
     cached: &mut CachedReader,
     pn: u32,
@@ -1614,9 +2044,22 @@ fn get_and_decode(
     display_h: u32,
     quality: ViewerQuality,
     max_tex_side: u32,
+    full_equivalent_w: u32,
     kind: ViewerRequestKind,
 ) -> anyhow::Result<DecodedPage> {
-    let full_key = (pn, display_w, display_h, quality, ViewerFrameStage::Full);
+    let full_key = (
+        pn,
+        display_w,
+        display_h,
+        quality,
+        max_tex_side,
+        if quality == ViewerQuality::Speed {
+            full_equivalent_w
+        } else {
+            0
+        },
+        ViewerFrameStage::Full,
+    );
 
     // ── LRU キャッシュヒット ───────────────────────────────────────────────
     if let Some(cached_frame) = cached.frame_cache.get(&full_key) {
@@ -1629,6 +2072,7 @@ fn get_and_decode(
         );
         return Ok(DecodedPage {
             frames: Arc::clone(&cached_frame.frames),
+            content_identity: cached_frame.content_identity,
             orig_w: cached_frame.logical_orig_w,
             orig_h: cached_frame.logical_orig_h,
             decode_ms: 0,
@@ -1654,6 +2098,7 @@ fn get_and_decode(
         display_h,
         quality,
         max_tex_side,
+        full_equivalent_w,
     )?;
     let decode_ms = decode_started.elapsed().as_millis();
     let total_ms = started.elapsed().as_millis();
@@ -1677,18 +2122,34 @@ fn get_and_decode(
     );
 
     let frames = Arc::new(vf.frames);
+    let content_identity = Some(frames_content_identity(frames.as_ref()));
     // LRU に保存（Arc::clone で所有権を共有: コピーコストなし）
     cached.frame_cache.put(
-        (pn, display_w, display_h, quality, ViewerFrameStage::Full),
+        (
+            pn,
+            display_w,
+            display_h,
+            quality,
+            max_tex_side,
+            if quality == ViewerQuality::Speed {
+                full_equivalent_w
+            } else {
+                0
+            },
+            ViewerFrameStage::Full,
+        ),
         Arc::new(CachedFrame {
             frames: Arc::clone(&frames),
+            content_identity,
             logical_orig_w: vf.orig_w,
             logical_orig_h: vf.orig_h,
+            animation_ready: false,
         }),
     );
 
     Ok(DecodedPage {
         frames,
+        content_identity,
         orig_w: vf.orig_w,
         orig_h: vf.orig_h,
         decode_ms,

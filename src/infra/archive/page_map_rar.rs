@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
 
 use crate::domain::page_map::{BookPageMap, PageDescriptor, PageFormat, SourceRevision};
 use crate::infra::image::page_map::{
@@ -174,10 +173,8 @@ fn build_rar_archive_plan(path: &Path) -> Result<RarArchivePlan, RarPageMapSlowF
 
     loop {
         let mut header = unrar_sys::HeaderDataEx::default();
-        let read_started = Instant::now();
         // SAFETY: `archive` は有効な open handle、`header` はこの呼び出し中だけ使う出力先。
         let read_ret = unsafe { unrar_sys::RARReadHeaderEx(archive.handle, &mut header as *mut _) };
-        let _ = read_started.elapsed();
         match read_ret {
             unrar_sys::ERAR_SUCCESS => {
                 let raw_entry_index = total_raw_entries as u32;
@@ -392,46 +389,42 @@ fn run_rar_worker(
                     current_raw_entry_index,
                 )?;
 
-                let metadata_started = Instant::now();
-                let (format, width, height) =
-                    match read_image_metadata_lightweight_first(&bytes, planned.format_hint) {
-                        LightweightImageMetadataOutcome::Ready {
-                            format,
-                            width,
-                            height,
-                        } => (format, width, height),
-                        LightweightImageMetadataOutcome::FallbackRequired
-                        | LightweightImageMetadataOutcome::Unsupported => {
-                            match read_image_metadata(&bytes) {
-                                Ok(Some((format, width, height))) => (format, width, height),
-                                Ok(None) => {
-                                    return Err(RarPageMapSlowFailure {
-                                        page_index: None,
-                                        entry_index: Some(
-                                            current_raw_entry_index
-                                                .try_into()
-                                                .ok()
-                                                .unwrap_or(u32::MAX),
-                                        ),
-                                        reason: RarPageMapSlowFailureReason::UnsupportedFormat,
-                                    });
-                                }
-                                Err(_) => {
-                                    return Err(RarPageMapSlowFailure {
-                                        page_index: None,
-                                        entry_index: Some(
-                                            current_raw_entry_index
-                                                .try_into()
-                                                .ok()
-                                                .unwrap_or(u32::MAX),
-                                        ),
-                                        reason: RarPageMapSlowFailureReason::Metadata,
-                                    });
-                                }
+                let lightweight = if planned.format_hint == Some(PageFormat::WebP) {
+                    LightweightImageMetadataOutcome::Unsupported
+                } else {
+                    read_image_metadata_lightweight_first(&bytes, planned.format_hint)
+                };
+                let (format, width, height) = match lightweight {
+                    LightweightImageMetadataOutcome::Ready {
+                        format,
+                        width,
+                        height,
+                    } => (format, width, height),
+                    LightweightImageMetadataOutcome::FallbackRequired
+                    | LightweightImageMetadataOutcome::Unsupported => {
+                        match read_image_metadata(&bytes) {
+                            Ok(Some((format, width, height))) => (format, width, height),
+                            Ok(None) => {
+                                return Err(RarPageMapSlowFailure {
+                                    page_index: None,
+                                    entry_index: Some(
+                                        current_raw_entry_index.try_into().ok().unwrap_or(u32::MAX),
+                                    ),
+                                    reason: RarPageMapSlowFailureReason::UnsupportedFormat,
+                                });
+                            }
+                            Err(_) => {
+                                return Err(RarPageMapSlowFailure {
+                                    page_index: None,
+                                    entry_index: Some(
+                                        current_raw_entry_index.try_into().ok().unwrap_or(u32::MAX),
+                                    ),
+                                    reason: RarPageMapSlowFailureReason::Metadata,
+                                });
                             }
                         }
-                    };
-                let _ = metadata_started.elapsed();
+                    }
+                };
                 debug_assert!(width > 0 && height > 0);
                 entries.push(RarIngestedEntry {
                     raw_entry_index: current_raw_entry_index.try_into().ok().unwrap_or(u32::MAX),

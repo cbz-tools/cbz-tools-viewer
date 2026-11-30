@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 
+use crate::domain::bgra8::Bgra8Pixels;
 use crate::domain::{page::ImageFormatHint, page_map::PageImageFormat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,12 +45,12 @@ pub fn logical_dimensions(width: u32, height: u32, orientation: ImageOrientation
     }
 }
 
-pub fn normalize_rgba(
+pub fn normalize_bgra(
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    mut pixels: Bgra8Pixels,
     orientation: ImageOrientation,
-) -> Result<(u32, u32, Vec<u8>)> {
+) -> Result<(u32, u32, Bgra8Pixels)> {
     let expected_len = usize::try_from(width)
         .ok()
         .and_then(|width| {
@@ -58,14 +59,18 @@ pub fn normalize_rgba(
                 .checked_mul(width)?
                 .checked_mul(4)
         })
-        .context("RGBA image dimensions overflow")?;
+        .context("BGRA image dimensions overflow")?;
     if pixels.len() != expected_len {
         anyhow::bail!(
-            "RGBA pixel buffer length mismatch: dimensions={width}x{height} pixels={}",
+            "BGRA pixel buffer length mismatch: dimensions={width}x{height} pixels={}",
             pixels.len()
         );
     }
-    if orientation == ImageOrientation::Normal || width == 0 || height == 0 {
+
+    if orientation == ImageOrientation::Normal {
+        return Ok((width, height, pixels));
+    }
+    if width == 0 || height == 0 {
         return Ok((width, height, pixels));
     }
 
@@ -78,37 +83,127 @@ pub fn normalize_rgba(
                 .checked_mul(width)?
                 .checked_mul(4)
         })
-        .context("oriented RGBA dimensions overflow")?;
-    let mut normalized = vec![0u8; dst_len];
-    let width = usize::try_from(width).context("RGBA width exceeds usize")?;
-    let height = usize::try_from(height).context("RGBA height exceeds usize")?;
-    let dst_width = usize::try_from(dst_width).context("oriented RGBA width exceeds usize")?;
+        .context("oriented BGRA dimensions overflow")?;
+    let width = usize::try_from(width).context("BGRA width exceeds usize")?;
+    let height = usize::try_from(height).context("BGRA height exceeds usize")?;
+    let dst_width = usize::try_from(dst_width).context("oriented BGRA width exceeds usize")?;
+    let dst_height = usize::try_from(dst_height).context("oriented BGRA height exceeds usize")?;
+    let output_width = u32::try_from(dst_width).context("oriented BGRA width exceeds u32")?;
+    let output_height = u32::try_from(dst_height).context("oriented BGRA height exceeds u32")?;
 
-    for y in 0..usize::try_from(dst_height).context("oriented RGBA height exceeds usize")? {
-        for x in 0..dst_width {
-            let (src_x, src_y) = match orientation {
-                ImageOrientation::Normal => (x, y),
-                ImageOrientation::FlipHorizontal => (width - 1 - x, y),
-                ImageOrientation::Rotate180 => (width - 1 - x, height - 1 - y),
-                ImageOrientation::FlipVertical => (x, height - 1 - y),
-                ImageOrientation::Transpose => (y, x),
-                ImageOrientation::Rotate90 => (y, height - 1 - x),
-                ImageOrientation::Transverse => (width - 1 - y, height - 1 - x),
-                ImageOrientation::Rotate270 => (width - 1 - y, x),
-            };
-            let src_offset = (src_y * width + src_x) * 4;
-            let dst_offset = (y * dst_width + x) * 4;
-            normalized[dst_offset..dst_offset + 4]
-                .copy_from_slice(&pixels[src_offset..src_offset + 4]);
+    let normalized = match orientation {
+        ImageOrientation::FlipHorizontal => {
+            let row_bytes = width
+                .checked_mul(4)
+                .context("BGRA row byte length overflow")?;
+            flip_horizontal(pixels.as_mut_slice(), width, row_bytes);
+            pixels
+        }
+        ImageOrientation::Rotate180 => {
+            reverse_pixels(pixels.as_mut_slice());
+            pixels
+        }
+        ImageOrientation::FlipVertical => {
+            let row_bytes = width
+                .checked_mul(4)
+                .context("BGRA row byte length overflow")?;
+            flip_vertical(pixels.as_mut_slice(), height, row_bytes);
+            pixels
+        }
+        ImageOrientation::Transpose
+        | ImageOrientation::Rotate90
+        | ImageOrientation::Transverse
+        | ImageOrientation::Rotate270 => {
+            let mut normalized = vec![0u8; dst_len];
+            transpose_tiled(
+                pixels.as_slice(),
+                &mut normalized,
+                width,
+                height,
+                dst_width,
+                dst_height,
+                orientation,
+            );
+            Bgra8Pixels::from_bgra(normalized).map_err(anyhow::Error::msg)?
+        }
+        ImageOrientation::Normal => unreachable!("Normal orientation returns above"),
+    };
+
+    Ok((output_width, output_height, normalized))
+}
+
+fn flip_horizontal(pixels: &mut [u8], width: usize, row_bytes: usize) {
+    for row in pixels.chunks_exact_mut(row_bytes) {
+        for left in 0..width / 2 {
+            swap_bgra_pixels(row, left, width - 1 - left);
         }
     }
+}
 
-    Ok((
-        u32::try_from(dst_width).context("oriented RGBA width exceeds u32")?,
-        u32::try_from(usize::try_from(dst_height).context("oriented RGBA height exceeds usize")?)
-            .context("oriented RGBA height exceeds u32")?,
-        normalized,
-    ))
+fn reverse_pixels(pixels: &mut [u8]) {
+    let pixel_count = pixels.len() / 4;
+    for left in 0..pixel_count / 2 {
+        swap_bgra_pixels(pixels, left, pixel_count - 1 - left);
+    }
+}
+
+fn flip_vertical(pixels: &mut [u8], height: usize, row_bytes: usize) {
+    for top_row in 0..height / 2 {
+        let top_start = top_row * row_bytes;
+        let bottom_start = (height - 1 - top_row) * row_bytes;
+        let (before_bottom, bottom_and_rest) = pixels.split_at_mut(bottom_start);
+        before_bottom[top_start..top_start + row_bytes]
+            .swap_with_slice(&mut bottom_and_rest[..row_bytes]);
+    }
+}
+
+fn swap_bgra_pixels(pixels: &mut [u8], left_pixel: usize, right_pixel: usize) {
+    let left_start = left_pixel * 4;
+    let right_start = right_pixel * 4;
+    let (before_right, right_and_rest) = pixels.split_at_mut(right_start);
+    let left = &mut before_right[left_start..left_start + 4];
+    let right = &mut right_and_rest[..4];
+    let temporary = [left[0], left[1], left[2], left[3]];
+    left.copy_from_slice(right);
+    right.copy_from_slice(&temporary);
+}
+
+fn transpose_tiled(
+    source: &[u8],
+    destination: &mut [u8],
+    width: usize,
+    height: usize,
+    dst_width: usize,
+    dst_height: usize,
+    orientation: ImageOrientation,
+) {
+    const TILE_SIZE: usize = 32;
+    let flip_source_x = matches!(
+        orientation,
+        ImageOrientation::Transverse | ImageOrientation::Rotate270
+    );
+    let flip_source_y = matches!(
+        orientation,
+        ImageOrientation::Rotate90 | ImageOrientation::Transverse
+    );
+
+    for tile_y in (0..dst_height).step_by(TILE_SIZE) {
+        let tile_y_end = tile_y.saturating_add(TILE_SIZE).min(dst_height);
+        for tile_x in (0..dst_width).step_by(TILE_SIZE) {
+            let tile_x_end = tile_x.saturating_add(TILE_SIZE).min(dst_width);
+            for y in tile_y..tile_y_end {
+                let destination_row = y * dst_width * 4;
+                for x in tile_x..tile_x_end {
+                    let source_x = if flip_source_x { width - 1 - y } else { y };
+                    let source_y = if flip_source_y { height - 1 - x } else { x };
+                    let source_offset = (source_y * width + source_x) * 4;
+                    let destination_offset = destination_row + x * 4;
+                    destination[destination_offset..destination_offset + 4]
+                        .copy_from_slice(&source[source_offset..source_offset + 4]);
+                }
+            }
+        }
+    }
 }
 
 pub fn for_page_format(data: &[u8], format: PageImageFormat) -> ImageOrientation {
@@ -167,10 +262,10 @@ pub fn jpeg(data: &[u8]) -> ImageOrientation {
         let Some(payload) = data.get(payload_start..payload_start + payload_len) else {
             return ImageOrientation::Normal;
         };
-        if marker == 0xE1 {
-            if let Some(orientation) = exif_orientation(payload) {
-                return orientation;
-            }
+        if marker == 0xE1
+            && let Some(orientation) = exif_orientation(payload)
+        {
+            return orientation;
         }
         pos = payload_start + payload_len;
     }
@@ -190,10 +285,10 @@ pub fn png(data: &[u8]) -> ImageOrientation {
             return ImageOrientation::Normal;
         };
         let chunk_type = &header[4..8];
-        if chunk_type == b"eXIf" {
-            if let Some(orientation) = tiff_orientation(payload) {
-                return orientation;
-            }
+        if chunk_type == b"eXIf"
+            && let Some(orientation) = tiff_orientation(payload)
+        {
+            return orientation;
         }
         if chunk_type == b"IDAT" || chunk_type == b"IEND" {
             break;
@@ -220,10 +315,10 @@ pub fn webp(data: &[u8]) -> ImageOrientation {
         let Some(payload) = data.get(payload_start..payload_start + length) else {
             return ImageOrientation::Normal;
         };
-        if &header[..4] == b"EXIF" {
-            if let Some(orientation) = exif_orientation(payload) {
-                return orientation;
-            }
+        if &header[..4] == b"EXIF"
+            && let Some(orientation) = exif_orientation(payload)
+        {
+            return orientation;
         }
         let Some(next) = payload_start
             .checked_add(length)

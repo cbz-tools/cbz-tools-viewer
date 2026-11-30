@@ -6,6 +6,8 @@ pub mod viewer_loader;
 
 use std::path::Path;
 
+pub(crate) use storage_medium::{StorageMedium, detect_storage_medium_cached};
+
 fn spad_early_start_threshold_percent_for_medium(medium: storage_medium::StorageMedium) -> usize {
     match medium {
         storage_medium::StorageMedium::Hdd => 50,

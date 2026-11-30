@@ -83,7 +83,7 @@ cbz-viewer.exe <file-path>
 対象実装:
 
 ```text
-src/app/platform.rs::normalize_dir_path
+src/infra/fs/mod.rs::normalize_dir_path
 ```
 
 ---

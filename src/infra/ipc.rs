@@ -4,7 +4,119 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::archive_settings::{FileSettings, ReadingState, SettingsStore};
+use crate::domain::ipc_contract::{AdjacentBook, ViewerBookState, ViewerFavoriteState};
 use crate::domain::ipc_contract::{LibraryToViewer, ViewerToLibrary};
+use crate::infra::favorite_store::FavoriteStore;
+use crate::util::path_eq::normalize_path_for_selection;
+
+pub(crate) fn viewer_start_page_from_settings(
+    resume_from_last_reading_position: bool,
+    file_settings: &FileSettings,
+    explicit_start_page: Option<usize>,
+) -> Option<usize> {
+    if let Some(explicit_start_page) = explicit_start_page {
+        return Some(explicit_start_page);
+    }
+    if !resume_from_last_reading_position
+        || !matches!(
+            file_settings.reading_state,
+            ReadingState::Reading | ReadingState::Read
+        )
+    {
+        return None;
+    }
+    match file_settings.resume_page {
+        Some(page)
+            if file_settings
+                .reading_page_count
+                .is_some_and(|count| page >= count) =>
+        {
+            Some(0)
+        }
+        resume_page => resume_page,
+    }
+}
+
+pub(crate) fn viewer_book_state_for_path(
+    favorite_store: &FavoriteStore,
+    path: &std::path::Path,
+    resume_from_last_reading_position: bool,
+    explicit_start_page: Option<usize>,
+) -> ViewerBookState {
+    viewer_book_state_with_settings(
+        favorite_store,
+        path,
+        resume_from_last_reading_position,
+        explicit_start_page,
+        &SettingsStore::load(),
+    )
+}
+
+pub(crate) fn viewer_book_state_with_settings(
+    favorite_store: &FavoriteStore,
+    path: &std::path::Path,
+    resume_from_last_reading_position: bool,
+    explicit_start_page: Option<usize>,
+    settings: &SettingsStore,
+) -> ViewerBookState {
+    let normalized = normalize_path_for_selection(path);
+    let favorite_state = if favorite_store.contains(&normalized) {
+        ViewerFavoriteState::On
+    } else {
+        ViewerFavoriteState::Off
+    };
+    let settings_path = crate::domain::archive_settings::book_settings_path(path);
+    let file_settings = settings.get(settings_path.as_path());
+    let start_page = viewer_start_page_from_settings(
+        resume_from_last_reading_position,
+        &file_settings,
+        explicit_start_page,
+    );
+    ViewerBookState {
+        favorite_state,
+        reading_state: file_settings.reading_state,
+        start_page,
+    }
+}
+
+pub(crate) fn adjacent_book_for_path(
+    favorite_store: &FavoriteStore,
+    path: std::path::PathBuf,
+    resume_from_last_reading_position: bool,
+) -> AdjacentBook {
+    adjacent_book_with_settings(
+        favorite_store,
+        path,
+        resume_from_last_reading_position,
+        &SettingsStore::load(),
+    )
+}
+
+pub(crate) fn adjacent_book_with_settings(
+    favorite_store: &FavoriteStore,
+    path: std::path::PathBuf,
+    resume_from_last_reading_position: bool,
+    settings: &SettingsStore,
+) -> AdjacentBook {
+    let book_state = viewer_book_state_with_settings(
+        favorite_store,
+        path.as_path(),
+        resume_from_last_reading_position,
+        None,
+        settings,
+    );
+    let settings_path = crate::domain::archive_settings::book_settings_path(path.as_path());
+    let page_count = settings
+        .get(settings_path.as_path())
+        .reading_page_count
+        .and_then(|count| u32::try_from(count).ok());
+    AdjacentBook {
+        path,
+        book_state,
+        page_count,
+    }
+}
 
 /// JSON payload の最大サイズ。末尾の改行は含まない。
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;

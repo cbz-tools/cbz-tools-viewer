@@ -21,6 +21,8 @@ const APP_ID: &str = "cbz-viewer";
 #[cfg(windows)]
 const RUNTIME_SUBDIRECTORY: &str = "runtime";
 #[cfg(windows)]
+const RUNTIME_CLEANUP_FLOOR: (u64, u64, u64) = (0, 5, 15);
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
@@ -56,9 +58,6 @@ fn cleanup_old_runtime_directories(current_runtime_dir: &Path) {
     let Some(runtime_root) = current_runtime_dir.parent() else {
         return;
     };
-    let Some(current_version) = parse_release_version(env!("CARGO_PKG_VERSION")) else {
-        return;
-    };
     let Ok(entries) = fs::read_dir(runtime_root) else {
         return;
     };
@@ -81,7 +80,7 @@ fn cleanup_old_runtime_directories(current_runtime_dir: &Path) {
         let Some(version) = parse_release_version(name) else {
             continue;
         };
-        if version < current_version {
+        if version < RUNTIME_CLEANUP_FLOOR {
             let _ = fs::remove_dir_all(entry.path());
         }
     }

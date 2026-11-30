@@ -16,7 +16,8 @@ pub struct PerformanceSettingsResolved {
 
 pub const PERFORMANCE_CACHE_MIN_MIB: u16 = 256;
 pub const PERFORMANCE_BG_MIN_WORKERS: u16 = 2;
-pub const SPAD_RAM_RATIO_MIN_PERCENT: u8 = 5;
+pub const SPAD_RAM_RATIO_MIN_PERCENT: u8 = 0;
+pub const SPAD_RAM_RATIO_DEFAULT_PERCENT: u8 = 5;
 pub const SPAD_RAM_RATIO_MAX_PERCENT: u8 = 30;
 
 fn bytes_to_mib(bytes: u64) -> u64 {
@@ -67,7 +68,7 @@ pub fn floor_to_power_of_two_candidate(min_mib: u16, upper_mib: u16, target_mib:
 pub fn even_candidates(min_value: u16, upper_value: u16) -> Vec<u16> {
     let upper_value = upper_value.max(min_value);
     let mut candidates = Vec::new();
-    let mut value = if min_value % 2 == 0 {
+    let mut value = if min_value.is_multiple_of(2) {
         min_value
     } else {
         min_value.saturating_add(1)
@@ -218,7 +219,7 @@ impl PerformanceResources {
             l1_vram_cache_max_mib: self.l1_default_mib(),
             l2_ram_cache_max_mib: self.l2_default_mib(),
             background_worker_count: self.bg_default_workers() as usize,
-            spad_ram_ratio_percent: SPAD_RAM_RATIO_MIN_PERCENT,
+            spad_ram_ratio_percent: SPAD_RAM_RATIO_DEFAULT_PERCENT,
         }
     }
 
@@ -240,7 +241,7 @@ impl PerformanceResources {
             spad_ram_ratio_percent: if danger_zone_enabled {
                 spad_ram_ratio_percent.clamp(SPAD_RAM_RATIO_MIN_PERCENT, SPAD_RAM_RATIO_MAX_PERCENT)
             } else {
-                SPAD_RAM_RATIO_MIN_PERCENT
+                SPAD_RAM_RATIO_DEFAULT_PERCENT
             },
         }
     }
