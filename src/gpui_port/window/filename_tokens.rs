@@ -67,6 +67,7 @@ pub(super) struct ExternalToolRunning {
     pub(super) tool_name: String,
     pub(super) path: PathBuf,
     pub(super) background: bool,
+    pub(super) tool_config_epoch: u64,
 }
 
 pub(super) fn parse_filename_tokens(filename: &str) -> Vec<FilenameToken> {

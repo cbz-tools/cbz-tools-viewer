@@ -2,6 +2,13 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.1] - 2026-12-01
+
+### Changed
+
+- Added external tool icons to the Library.
+- Improved prefetching.
+
 ## [0.6.0] - 2026-11-30
 
 ### Changed

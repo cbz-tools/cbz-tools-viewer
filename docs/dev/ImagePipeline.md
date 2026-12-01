@@ -11,7 +11,7 @@
 | Thumbnail / Preview | `src/infra/worker/thumb_worker.rs` とPreview経路 | RAM上のBGRA8とディスクWebPの色順を明示的に分離する |
 | L2 | `src/infra/cache/viewer_bgra.rs` | BGRA8のCPUページを保持し、既存のadmission / evictionを維持する |
 | SPAD | `SpadReadyPage` / `FrameData` | BGRA8のReadyを保持して本移動後にL1へ渡す |
-| GPUI | `src/gpui_port/window.rs` の `gpui_frame()` / `RenderImage` | BGRA8を受け取り、R/B交換せず描画用画像を構築する |
+| GPUI | `src/gpui_port/window/image_render.rs` の `gpui_frame()` / `RenderImage` | BGRA8を受け取り、R/B交換せず描画用画像を構築する |
 
 本書は、GPUIの画像パイプラインで扱う非圧縮画素の契約と実装境界を定義する。
 
@@ -169,6 +169,21 @@ L2の内部型は `BgraPageCache`、`BgraReadyEntrySnapshot`、`TooLargeForBgBgr
 - Library結果の採用では単独所有への移行を試し、共有中の場合に限って表示用の所有bufferへcopyする。
 - 動画サムネイルはWebP encode後に画素bufferをReadyへmoveし、encodeのために `DecodedImage` 全量をcloneしない。動画サムネイルとPreviewは `VideoFrameSource` で採用フレームを `libswscale` によりBGRA8へ変換・縮小する。FFmpegの出力planeからstrideに従って各行の有効画素を連続bufferへcopyし、`Bgra8Pixels` に所有権を渡す。後段の `fast_image_resize` は使用しない。
 - 共有中のbufferを破壊的に変更しない。frame更新、stale result排除、GPU Texture寿命、メモリ予算、優先順位、再試行を維持する。
+
+### Viewer静止画RenderImage生成のスレッド境界
+
+Viewer静止画の`render_image_shared_cancellable()`は、L2 hit、新規decode結果、Future、SPAD本移動後の共通生成Workerから呼ぶ。Worker入力はBGRA8 `Arc<Vec<FrameData>>`、`max_texture_side`、取消フラグであり、GPUI `RenderImage`生成はCPUのみで行う。gpui-pre 0.3.14の`RenderImage::new()`はatomic ID採番と所有Frameの保持だけを行い、Window/Appには依存しない。WorkerからUI Entity、L1/L2/SPAD状態、GPU APIを変更しない。
+
+入力Arcと各`Bgra8Pixels`が唯一所有なら既存規則どおり画素Vecを`image::Frame`へmoveする。共有時はBGRA8を出力bufferへ一度copyし、最大8 MiB chunkの境界でVisible優先cancelを確認する。チャネル順、delay、寸法検証、予約計算は従来どおり。Visible完了時は出力Arcを`PendingVisibleDisplay`へ渡し、該当request予約を解除する。holdは最大2静止page、各`4 × S²` / 合計`8 × S²` bytes以下で同一画像IDを一度数える。両側確定後のsnapshotがArcを所有し、キャッシュ登録・退避と独立して保持する。refreshでは適合する同じArcを使用する。失敗・取消時はrequestと不要なholdを終結させる。Animationの`render_image_borrowed()`は従来のUI側経路を維持する。
+
+Decode要求と静止画生成結果が同じ実行中表示位置を参照する。入力による最新目標更新で実行中の画素・生成予約を無効化しない。左右の片側hitはその実行中需要に保持し、両側L2 ReadyならDecodeせず生成へ進む。現行の1 Visible実行枠と予約上限を使う。
+
+候補・開始・完了未採用・L1採用を別段階とする。Futureは新計画で選択中のReady画素から開始し、CPU枠・RAM・待機中Visibleを既存Coordinatorで調停する。表示未確定中にFutureの単一大画像排他予約は開始しない。通常Decode待ちだけでは適格な通常Futureを一律停止しない。枠解放・結果・需要やReady更新で再評価する。予約と枠の条件は [SimpleStreaming.md](SimpleStreaming.md) に従う。
+
+Visible resolveはL2の適合signatureと入力Arc/revisionを一度の読取で解決し、Busy・miss・Readyを区別する。生成中の側のDecode結果は既存groupで代替として待機させる。表示用の保持上限と実行枠は従来どおり。
+
+
+Workerの`Result<Arc<RenderImage>, RenderImageBuildError>`は、要求IDを保持するUI側の処理が弱いViewer Entityへ返し、request ID・session/open/document generation・page/signature・content revision・`DisplayRequirement`・texture上限をUIで再検証してL1へ採用する。失敗による再試行抑止は、要求時のnavigationとsource条件に結び付ける。生成失敗・cancel・staleのbufferはL1登録前に解放する。現在Visibleの生成failure/reject/retry suppressionは有効な代替sourceを再解決し、SPADなら通常decode fallbackを優先する。代替がなければfailure reason付きterminal errorを現在需要へ渡し、Future-only、stale、cancelled errorは表示errorにしない。`paint_image`、`drop_image`、pin、GPU atlas upload、retire/retryはUI threadのままにする。
 
 ---
 

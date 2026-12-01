@@ -74,7 +74,7 @@ Existing value ranges, steps, immediate application, and persistence are unchang
 
 Select External Tools on the left. All three tool slots remain visible and editable in place. Each slot includes Name, Shortcut, Start mode (Background or Normal), Executable, and Arguments. Set Executable to the program to start. In Arguments, `{path}` becomes the target book's full path, `{name_ext}` its filename with extension, and `{name}` its filename without extension. Edit or clear the fields to configure a slot or leave it unused.
 
-In Library, right-click a book (or selected books) and choose External Tools > a configured tool. In Viewer, use the External Tools toolbar or its configured shortcut. A tool must have a non-empty Name and Executable to appear in these launch surfaces. The app starts the configured executable with the target path; it does not provide or install the external tool.
+In Library, run a tool for the selected books from its toolbar button or by pressing its configured shortcut with the book grid focused. You can also use the right-click External Tools menu. In Viewer, use the External Tools toolbar or the same configured shortcut. Up to three tools with a non-empty Name and Executable appear; each button shows its configured shortcut and uses the tool name as its tooltip. The app starts the configured executable with the target path; it does not provide or install the external tool.
 
 ### Web Search settings
 
@@ -96,6 +96,12 @@ Changes to cache capacities, worker count, and adjacent-book preload RAM take ef
 ---
 
 ## Library screen
+
+### Toolbar
+
+The path field, configured External Tools, Viewer opening mode, sorting, search, and settings appear in that order. The path field adjusts to the number of valid tools; no tool area is reserved when none are configured. Run a tool for one or several selected archives at once. Mixed selections include archives only. Shortcuts use a single key without modifiers. Search, path editing, and dialogs suspend tool shortcuts. The buttons are disabled without an archive selection and while a tool is running. Running, success, and failure use the same feedback as Viewer. For Normal mode, success means the process launched; for Background, it means the process finished.
+
+The single Viewer opening mode icon shows the current setting. Click it to switch how the next Viewer opens from Library, windowed or fullscreen. The setting is saved and restored after restart. F11 changes an already open Viewer separately.
 
 ### Library left pane
 
@@ -120,6 +126,7 @@ Use the `Show / hide library` button at the top left to toggle the left pane. It
 | Ctrl+C | Copy path |
 | Ctrl+L / Alt+D | Edit the path field |
 | Ctrl+F | Focus the search box |
+| Configured External Tools key | Run the tool for the selected archives while the book grid has focus |
 | Alt+← / Alt+→ | Go back / forward in folder-navigation history |
 | Alt+↑ | Go to the parent folder |
 | F5 | Reload the current folder |

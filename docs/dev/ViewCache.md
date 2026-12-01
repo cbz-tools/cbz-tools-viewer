@@ -12,7 +12,8 @@ View Cacheは、GPUIがViewのlayout／paint結果を再利用する最適化で
 
 | 構成 | 主な責務 |
 |---|---|
-| Viewer Coordinator | Document、ページ処理、Worker／IPC、Frame Store、画像のpin／drop順序、表示Entity向け入力を管理する。 |
+| Viewer Coordinator | Document、ページ処理、Worker／IPC、非同期静止画生成要求と結果採用、Frame Store、画像のpin／drop順序、表示Entity向け入力を管理する。 |
+| Viewer RenderImage Worker | BGRA8 FrameDataからCPU上のRenderImageだけを生成し、request ID付き結果を弱Entityへ返す。Window/App、L1/L2/SPAD状態、GPUを操作しない。 |
 | Library Coordinator | 蔵書・履歴データ、Worker／IPC、ファイル操作、世代・要求、サムネイルStore、表示入力、Grid／History需要を管理する。 |
 | 表示Entity | 入力を描画し、表示を変える操作を自身の状態または親へのイベントとして扱う。モデルやWorkerを直接変更しない。 |
 | Presentation Update | Libraryの状態変化を描画前に表示入力へ反映し、必要な差分通知と需要reconcileを行う。 |
@@ -71,6 +72,29 @@ Preview reconcile、Window Geometry、InputState同期、Grid／History需要、
 History Entityへ渡す画像は現在のvisible／prefetch範囲に限る。Historyの画像revisionは実際の画像map変更を表し、履歴の需要revision、要求generation、画像退役状態とは独立して扱う。
 
 Thumbnail StoreとViewer Frame Storeが画像の所有権・退役を管理する。History Entityの入力やGPUI sceneがstoreに代わる所有者にならないようにし、画像の置換・削除・retain・rekey・History非表示化後も既存のArc参照確認、GPU drop、保留処理、retry、終了処理の順序を保つ。View Cacheを理由に画像予算や寿命管理を変更しない。
+
+### Viewer静止画の生成要求と結果通知
+
+Viewer CoordinatorはVisible 1枠、Future 1枠の要求状態を管理し、queued要求にはrequest IDと画像identityだけを保持する。実行中Workerは既存L2/SPAD ownerのsource Arcを共有し、完了後の未採用RenderImageもadopt/dropまで同じRAM予約を占める。要求はqueued/running/completed/cancelling/adopted/droppedを通り、各終端で自身のrequest IDだけを占有解除する。古い結果は新要求の枠を解除できない。
+
+Worker完了は既存`background_spawn`と`WeakEntity::update`でCoordinatorへ通知する。Coordinatorはsession/open/document generation、page signature、content revision、現在の`DisplayRequirement`、max texture side、表示需要またはFutureの最新Planner候補を再検証してからL1 Frame Storeへ登録する。WorkerはL1/L2 Cacheや表示状態を変更しない。L1 History/Future hitは既存Arc<RenderImage>を即時返し、静止画L1 missだけが非同期要求になる。
+
+Coordinatorの`PendingVisibleDisplay`は次の表示の最大2物理pageを揃える。現在の静止画の正当な所有者は`ViewerDisplaySnapshot`とし、適合する表示中Arcはrefreshで直接再利用する。左右確定後にHistory登録・Future昇格・hitのtouchを行い、L1/L2退避は表示画像の寿命を決めない。需要の変化では各pageの適合性を調べ、有効な反対側のholdを維持する。
+
+Progress Rowの入力と目標ラベルは最新目標を追い、Canvasは確定snapshotを使う。Coordinatorは実行中の見開き1件にだけ確定前保持を割り当てる。有効な中間確定後は通常の退役順序で旧画像を解放し、次の解決をイベント内で開始する。
+
+L1登録とAtlas warmup paintを分離する。現表示のCanvasを確定済みsnapshotから構成でき、retained本・viewport遷移・対象アニメーション・Visible upload retryで停止していない場合、最新表示への着地やplaceholder解除を待たず、適合するFutureをVisibleのpaint後に準備する。Future retryは既存の世代・画像ID・再試行契約に従う。paint通知はAtlas API呼び出し結果でありGPU実行完了ではない。
+
+Coordinatorは適合するholdを確保した側だけ即時Decodeを論理退役させる。各側のrequest IDとinflightを同時に外し、後着の成功・エラー・取消は通常のownership gateで破棄する。実行中Workerに追加の取消命令は要求しない。
+
+
+各静止pageの出力はmax texture side Sに対し`4 × S²` bytes以下、holdは最大2 pageかつ画像ID単位で`8 × S²` bytes以下とし、生成の256 MiB予約と独立させる。旧表示・retained表示・未確定画像・L1・Canvasは同じArcを参照できる。所有者から外れた画像は既存pending dropに渡し、他の所有者またはCanvas pinがあればGPU dropを延期する。Sprite Atlasはpaint/dropによるGPU割当・転送・再利用を担う。Animationは既存のUI生成と再生契約を維持する。
+
+一時RAM予約は各生成の入力BGRA画素と同量の出力bufferを合算し、Viewer合計256 MiBを通常上限とする。単一のTexture上限内oversize画像は予約量にかかわらず単独実行し、出力ができないサイズや失敗結果は採用前に解放する。Visibleの需要が予算を押し出す場合、低優先Futureに協調cancelを要求し、8 MiB以下のcopy chunk境界でworker枠を返す。完成済みFutureをVisibleのために優先破棄するのは、Visible枠が空き、現在のRAM予約では開始できず、別identityの完成Futureだけを解放すると既存の通常または大画像排他条件で開始できる場合に限る。保持された完成結果は既存のFuture admissionで採用または破棄する。Viewer終了時は弱Entity更新に失敗した結果をWorker側でdropし、保持Arcとbufferを解放する。
+
+`paint_image` / `drop_image`、Canvas pin、retained snapshot、Atlas upload、upload retry、pending drop flushはUI側の既存経路に残す。Future/History容量、Cache retention、Animation UI thread生成、Progress Rowの入力配信は変えない。Viewer終了時はrequestをcancelし、未採用結果とSPAD pending source Arcを解放する。
+
+現在の表示需要に対する生成failure/reject/retry suppressionは、request占有の解除とは別に終端化する。Coordinatorは同一需要で利用可能なcached/alternate sourceを先に再解決し、SPAD Visible failureなら通常decode fallbackを優先する。それでも表示不能ならreason付きterminal errorをcurrent demandへ保存し、既存Viewer page error inputへ流してpending placeholderを永久に残さない。Future-only、stale、cancelled failureは表示errorにしない。新しいdemand keyまたはpage revisionでterminal errorを破棄する。
 
 ## 設計上の制約
 

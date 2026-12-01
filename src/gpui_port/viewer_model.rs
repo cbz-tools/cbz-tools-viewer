@@ -445,6 +445,8 @@ struct InteractivePendingGroup {
     page_right: Option<u32>,
     left_request_id: Option<u64>,
     right_request_id: Option<u64>,
+    left_page_revision: Option<u64>,
+    right_page_revision: Option<u64>,
     left_result: Option<ViewerResult>,
     right_result: Option<ViewerResult>,
 }
@@ -566,6 +568,7 @@ pub struct ViewerDocument {
     pub current: u32,
     pub displayed_current: Option<u32>,
     requested_current: u32,
+    display_request_nav_id: u64,
     visible_commit_pending: bool,
     active_animation_stream_view: Option<u32>,
     animation_stream_request_ids: [Option<u64>; 2],
@@ -860,6 +863,12 @@ pub(super) enum L2ReadyUnavailable {
     Busy,
     Changed,
     Failed,
+}
+
+pub(super) struct VisibleStaticSource {
+    pub(super) key: PageRenderSignatureKey,
+    pub(super) frames: Arc<Vec<FrameData>>,
+    pub(super) content_revision: Option<u64>,
 }
 
 fn update_spad_capacity(schedule: &mut SpadBookSchedule, max_bytes: usize) {
@@ -1255,6 +1264,7 @@ impl ViewerDocument {
             current,
             displayed_current: None,
             requested_current: current,
+            display_request_nav_id: 1,
             visible_commit_pending: false,
             active_animation_stream_view: None,
             animation_stream_request_ids: [None; 2],
@@ -1345,6 +1355,9 @@ impl ViewerDocument {
             self.dispatch_spad_requests();
         } else {
             self.viewport_reconcile_pending = true;
+            if self.pending_interactive_group.is_some() || self.requested_current != self.current {
+                self.mark_view_reload();
+            }
         }
         true
     }
@@ -1537,7 +1550,7 @@ impl ViewerDocument {
         if self.page_count == 0 {
             return false;
         }
-        let base = self.navigation_base_page();
+        let base = self.current;
         let (page_left, page_right) = display_pages_for_physical_page(
             base,
             self.page_count,
@@ -1811,7 +1824,7 @@ impl ViewerDocument {
         }
     }
 
-    pub fn navigation_base_page(&self) -> u32 {
+    fn decode_navigation_base_page(&self) -> u32 {
         match self.navigation_mode {
             NavigationMode::FollowLatest => self.current,
             NavigationMode::Sequential => {
@@ -1831,12 +1844,12 @@ impl ViewerDocument {
             },
             SpreadMode::Spread => WorkingSetAnchorPage::Spread {
                 navigation_page: self
-                    .navigation_base_page()
+                    .decode_navigation_base_page()
                     .min(self.page_count.saturating_sub(1)),
             },
             SpreadMode::Auto => WorkingSetAnchorPage::Auto {
                 navigation_page: self
-                    .navigation_base_page()
+                    .decode_navigation_base_page()
                     .min(self.page_count.saturating_sub(1)),
             },
         }
@@ -1870,10 +1883,25 @@ impl ViewerDocument {
         self.navigation_consecutive_count = snapshot.consecutive_count;
     }
 
-    pub(super) fn record_navigation_request(&mut self, pending_before: bool) {
-        if !pending_before {
-            self.requested_current = self.current;
-        }
+    pub(super) fn display_request_nav_id(&self) -> u64 {
+        self.display_request_nav_id
+    }
+
+    pub(super) fn active_display_pages(&self) -> Vec<u32> {
+        self.display_pages_for(self.requested_current)
+    }
+
+    pub(super) fn select_latest_display_request(&mut self) {
+        self.cancel_pending_interactive();
+        self.display_result_pages.clear();
+        self.errors.clear();
+        self.requested_current = self.current;
+        self.display_request_nav_id = self.active_nav_id;
+        self.visible_commit_pending = false;
+        self.clear_animation_stream_state();
+        self.loader
+            .send_animation_stream_prune(self.active_nav_id, self.current);
+        self.spad_display_stable = false;
     }
 
     pub fn visible_pages(&self) -> Vec<u32> {
@@ -1894,14 +1922,15 @@ impl ViewerDocument {
     }
 
     pub fn next(&mut self) {
-        self.navigate_from(self.current, true);
+        self.navigate_step(true);
     }
 
     pub fn previous(&mut self) {
-        self.navigate_from(self.current, false);
+        self.navigate_step(false);
     }
 
-    pub fn navigate_from(&mut self, base_page: u32, forward: bool) {
+    pub fn navigate_step(&mut self, forward: bool) {
+        let base_page = self.current;
         let next_page = navigation_target_page(
             base_page,
             self.page_count,
@@ -1914,14 +1943,29 @@ impl ViewerDocument {
             return;
         };
         if next_page != self.current {
+            let direction = if forward { 1 } else { -1 };
+            let preserve = self.navigation_mode == NavigationMode::FollowLatest
+                && self.prefetch_dir == direction
+                && self.displayed_current != Some(self.requested_current)
+                && next_page.cmp(&self.current)
+                    == if forward {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    };
             self.current = next_page;
-            self.prefetch_dir = if forward { 1 } else { -1 };
-            self.mark_navigation_changed();
+            self.prefetch_dir = direction;
+            if preserve && self.display_request_is_on_path(self.requested_current) {
+                self.active_nav_id = self.active_nav_id.saturating_add(1);
+            } else {
+                self.mark_navigation_changed();
+            }
         }
     }
 
     pub fn first(&mut self) {
-        if self.current != 0 {
+        self.navigation_mode = NavigationMode::Sequential;
+        if self.current != 0 || self.requested_current != 0 {
             self.prefetch_dir = 1;
             self.current = 0;
             self.mark_navigation_changed();
@@ -1929,15 +1973,17 @@ impl ViewerDocument {
     }
 
     pub fn last(&mut self) {
+        self.navigation_mode = NavigationMode::Sequential;
         let previous_page = self.current;
         self.current = self.page_count.saturating_sub(1);
-        if self.current != previous_page {
+        if self.current != previous_page || self.requested_current != self.current {
             self.prefetch_dir = -1;
             self.mark_navigation_changed();
         }
     }
 
     pub fn seek(&mut self, page: u32) {
+        self.navigation_mode = NavigationMode::Sequential;
         if self.page_count == 0 {
             return;
         }
@@ -1988,6 +2034,7 @@ impl ViewerDocument {
         self.cancel_pending_interactive();
         self.clear_animation_stream_state();
         self.active_nav_id = self.active_nav_id.saturating_add(1);
+        self.display_request_nav_id = self.active_nav_id;
         self.loader
             .send_animation_stream_prune(self.active_nav_id, self.current);
         let mut invalidated_pages = self
@@ -2031,6 +2078,7 @@ impl ViewerDocument {
 
     fn mark_navigation_changed(&mut self) {
         self.active_nav_id = self.active_nav_id.saturating_add(1);
+        self.select_latest_display_request();
         // Public drops the interactive L1 RGBA cache on every page request.
         // Keep a previous page's decoded pixels from consuming the active L2
         // budget or being reused after a failed navigation.
@@ -2044,29 +2092,13 @@ impl ViewerDocument {
             self.current,
             &protected_pages,
         );
-        // A navigation change makes every in-flight display group obsolete.
-        // Keep the physical worker work alone, but remove its logical request
-        // ownership so a late result cannot replace the current display.
-        self.cancel_pending_interactive();
-        self.display_result_pages.clear();
-        self.clear_animation_stream_state();
-        self.errors.clear();
         self.l2_manager.clear_bg_admission_state();
-        self.loader
-            .send_animation_stream_prune(self.active_nav_id, self.current);
-        self.spad_display_stable = false;
     }
 
-    fn mark_view_reload(&mut self) {
+    pub(super) fn mark_view_reload(&mut self) {
         self.active_nav_id = self.active_nav_id.saturating_add(1);
+        self.select_latest_display_request();
         self.visible_commit_pending = self.displayed_current == Some(self.current);
-        self.loader
-            .send_animation_stream_prune(self.active_nav_id, self.current);
-        self.cancel_pending_interactive();
-        self.display_result_pages.clear();
-        self.clear_animation_stream_state();
-        self.errors.clear();
-        self.spad_display_stable = false;
     }
 
     fn clear_animation_stream_state(&mut self) {
@@ -2109,7 +2141,7 @@ impl ViewerDocument {
     }
 
     fn make_request(&self, page: u32, interactive: bool) -> ViewerLoadRequest {
-        let visible_pages = self.display_pages();
+        let visible_pages = self.active_display_pages();
         let paired = (visible_pages.len() > 1 && visible_pages.contains(&page))
             || self.page_uses_pair_decode(page);
         ViewerLoadRequest {
@@ -2171,7 +2203,7 @@ impl ViewerDocument {
                 self.loader.background_worker_count,
             ),
             nav_id: if interactive {
-                self.active_nav_id
+                self.display_request_nav_id
             } else {
                 self.generation
             },
@@ -2242,7 +2274,7 @@ impl ViewerDocument {
     }
 
     fn page_display_held(&self, page: u32) -> bool {
-        self.display_pages().contains(&page) || self.visible_pages().contains(&page)
+        self.active_display_pages().contains(&page) || self.visible_pages().contains(&page)
     }
 
     fn promote_or_touch_interactive_frame(&mut self, page: u32) {
@@ -2298,16 +2330,23 @@ impl ViewerDocument {
     }
 
     fn has_suitable_bgra_cache_frame(&self, page: u32) -> bool {
+        self.probe_suitable_bgra_cache_frame(page).unwrap_or(false)
+    }
+
+    fn probe_suitable_bgra_cache_frame(&self, page: u32) -> Result<bool, L2ReadyUnavailable> {
         let requirement = self.display_requirement(page);
-        Self::best_frame_signature_in_cache(&self.interactive_bgra_cache, page, requirement)
+        if Self::best_frame_signature_in_cache(&self.interactive_bgra_cache, page, requirement)
             .is_some()
-            || self
-                .background_bgra_cache
-                .try_read()
-                .ok()
-                .is_some_and(|cache| {
-                    Self::best_frame_signature_in_cache(&cache, page, requirement).is_some()
-                })
+        {
+            return Ok(true);
+        }
+        match self.background_bgra_cache.try_read() {
+            Ok(cache) => {
+                Ok(Self::best_frame_signature_in_cache(&cache, page, requirement).is_some())
+            }
+            Err(TryLockError::WouldBlock) => Err(L2ReadyUnavailable::Busy),
+            Err(TryLockError::Poisoned(_)) => Err(L2ReadyUnavailable::Failed),
+        }
     }
 
     fn has_suitable_interactive_bgra_cache_frame(&self, page: u32) -> bool {
@@ -2380,17 +2419,78 @@ impl ViewerDocument {
             .and_then(|cache| cache.peek_exact(&key))
             .or_else(|| self.interactive_bgra_cache.peek_exact(&key))
             .map(|(frames, _)| frames)
-            .or_else(|| {
-                (self.page_display_held(key.page)
-                    && self.ready_signatures.get(&key.page) == Some(&key))
-                .then(|| self.ready.get(&key.page).cloned())
-                .flatten()
-            })
+            .or_else(|| self.held_display_frame_for_signature(key))
+    }
+
+    fn held_display_frame_for_signature(
+        &self,
+        key: PageRenderSignatureKey,
+    ) -> Option<Arc<Vec<FrameData>>> {
+        if self.page_display_held(key.page) && self.ready_signatures.get(&key.page) == Some(&key) {
+            return self.ready.get(&key.page).cloned();
+        }
+        None
+    }
+
+    pub(super) fn visible_static_source(
+        &self,
+        page: u32,
+        requirement: DisplayRequirement,
+    ) -> Result<Option<VisibleStaticSource>, L2ReadyUnavailable> {
+        let interactive =
+            Self::best_frame_signature_in_cache(&self.interactive_bgra_cache, page, requirement);
+        let background = self.background_bgra_cache.try_read();
+        let mut busy = false;
+        if let Ok(cache) = &background {
+            let key = interactive
+                .or_else(|| Self::best_frame_signature_in_cache(cache, page, requirement));
+            if let Some(key) = key
+                && let Some((frames, _)) = cache.peek_exact(&key)
+            {
+                return Ok(Some(VisibleStaticSource {
+                    key,
+                    frames,
+                    content_revision: cache.content_revision(&key),
+                }));
+            }
+        } else if matches!(background, Err(TryLockError::WouldBlock)) {
+            busy = true;
+        }
+        if let Some(key) = interactive
+            && let Some((frames, _)) = self.interactive_bgra_cache.peek_exact(&key)
+        {
+            return Ok(Some(VisibleStaticSource {
+                key,
+                frames,
+                content_revision: self.interactive_bgra_cache.content_revision(&key),
+            }));
+        }
+        if let Some(key) = self.ready_signatures.get(&page).copied()
+            && key.render_signature.is_suitable_for(requirement)
+            && let Some(frames) = self.held_display_frame_for_signature(key)
+        {
+            return Ok(Some(VisibleStaticSource {
+                key,
+                frames,
+                content_revision: None,
+            }));
+        }
+        if busy {
+            Err(L2ReadyUnavailable::Busy)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn l2_ready_revision(&self) -> Option<u64> {
-        (!self.l2_status.failed && self.l2_status_is_current())
-            .then_some(self.l2_status.cache_revision)
+        // The L2 plan generation includes navigation inputs. Its Ready
+        // pixels belong to the book/document; consumers check the actual
+        // cache revision and each page's render signature independently.
+        (!self.l2_status.failed
+            && self.l2_status.document_generation == self.generation
+            && self.l2_status.book_id.as_ref()
+                == Some(&crate::domain::archive::BookId::from_path(&self.path)))
+        .then_some(self.l2_status.cache_revision)
     }
 
     fn read_l2_ready<T>(
@@ -2431,16 +2531,28 @@ impl ViewerDocument {
         })
     }
 
+    pub(super) fn l2_ready_has_revision(
+        &self,
+        cache_revision: u64,
+        key: PageRenderSignatureKey,
+        content_revision: u64,
+    ) -> Result<bool, L2ReadyUnavailable> {
+        self.read_l2_ready(cache_revision, |cache| {
+            Some(cache.content_revision(&key) == Some(content_revision))
+        })
+    }
+
     pub(super) fn wake_after_l2_write(&self) {
         self.l2_manager.wake_after_cache_write();
     }
 
-    pub fn desired_future_pages(&self, visible_pages: &[u32], visible_end: u32) -> Vec<u32> {
-        let desired = desired_gpu_warmup_sequence(
-            self.visible_current(),
-            self.page_count,
-            visible_pages.to_vec(),
-        );
+    pub fn desired_future_pages(
+        &self,
+        anchor: u32,
+        visible_pages: &[u32],
+        visible_end: u32,
+    ) -> Vec<u32> {
+        let desired = desired_gpu_warmup_sequence(anchor, self.page_count, visible_pages.to_vec());
         // GPU warmup is strictly forward from the visible range. Earlier pages
         // belong to the separate History cache, including at the final page.
         desired
@@ -2520,12 +2632,23 @@ impl ViewerDocument {
     }
 
     pub fn start_initial_load(&mut self, gpu_cache_hits: &[u32]) -> bool {
+        self.start_initial_load_with_image_generation_hits(gpu_cache_hits, &[])
+    }
+
+    pub fn start_initial_load_with_image_generation_hits(
+        &mut self,
+        gpu_cache_hits: &[u32],
+        image_generation_hits: &[u32],
+    ) -> bool {
         if !self.initial_load_pending {
             return false;
         }
         self.initial_load_pending = false;
         self.requested_current = self.current;
-        self.enqueue_visible_and_neighbors_with_gpu_cache_hits(gpu_cache_hits);
+        self.enqueue_visible_and_neighbors_with_image_generation_hits(
+            gpu_cache_hits,
+            image_generation_hits,
+        );
 
         true
     }
@@ -2535,22 +2658,42 @@ impl ViewerDocument {
     }
 
     pub fn enqueue_visible_and_neighbors_with_gpu_cache_hits(&mut self, gpu_cache_hits: &[u32]) {
+        self.enqueue_visible_and_neighbors_with_image_generation_hits(gpu_cache_hits, &[]);
+    }
+
+    /// Returns whether a visible side deferred Decode until the cache-write wake.
+    pub fn enqueue_visible_and_neighbors_with_image_generation_hits(
+        &mut self,
+        gpu_cache_hits: &[u32],
+        image_generation_hits: &[u32],
+    ) -> bool {
         if self.initial_load_pending {
-            return;
+            return false;
         }
-        if self.pending_interactive_group.is_none() {
-            self.requested_current = self.current;
-            self.prefetch_anchor_view = self.current;
-            self.enqueue_interactive(self.current, gpu_cache_hits);
-        }
+        let waiting_for_l2 = if self.pending_interactive_group.is_none() {
+            self.prefetch_anchor_view = self.requested_current;
+            self.enqueue_interactive(
+                self.requested_current,
+                gpu_cache_hits,
+                image_generation_hits,
+            )
+        } else {
+            false
+        };
         self.prune();
         self.refresh_background_streaming();
         self.dispatch_spad_requests();
+        waiting_for_l2
     }
 
-    fn enqueue_interactive(&mut self, page: u32, gpu_cache_hits: &[u32]) {
+    fn enqueue_interactive(
+        &mut self,
+        page: u32,
+        gpu_cache_hits: &[u32],
+        image_generation_hits: &[u32],
+    ) -> bool {
         if self.pending_interactive_group.is_some() {
-            return;
+            return false;
         }
         let (page_left, page_right) = display_pages_for_physical_page(
             page,
@@ -2564,13 +2707,18 @@ impl ViewerDocument {
             .flatten()
             .collect::<Vec<_>>();
         if request_pages.is_empty() {
-            return;
+            return false;
         }
         if request_pages
             .iter()
             .all(|request_page| gpu_cache_hits.contains(request_page))
         {
-            return;
+            return false;
+        }
+        if request_pages.iter().all(|request_page| {
+            gpu_cache_hits.contains(request_page) || image_generation_hits.contains(request_page)
+        }) {
+            return false;
         }
         if let (Some(left), Some(right)) = (page_left, page_right) {
             if gpu_cache_hits.contains(&left)
@@ -2578,14 +2726,14 @@ impl ViewerDocument {
             {
                 self.promote_or_touch_interactive_frame(right);
 
-                return;
+                return false;
             }
             if gpu_cache_hits.contains(&right)
                 && self.has_suitable_interactive_bgra_cache_frame(left)
             {
                 self.promote_or_touch_interactive_frame(left);
 
-                return;
+                return false;
             }
         }
         for request_page in &request_pages {
@@ -2593,32 +2741,53 @@ impl ViewerDocument {
                 self.promote_or_touch_interactive_frame(*request_page);
             }
         }
+        let mut waiting_for_l2 = false;
         let request_sides = [page_left, page_right]
             .into_iter()
             .enumerate()
             .filter_map(|(side, request_page)| {
                 request_page
                     .filter(|page| {
-                        !gpu_cache_hits.contains(page)
-                            && !self.has_suitable_interactive_bgra_cache_frame(*page)
-                            && !self.errors.contains_key(page)
+                        if gpu_cache_hits.contains(page)
+                            || image_generation_hits.contains(page)
+                            || self.errors.contains_key(page)
+                        {
+                            return false;
+                        }
+                        let observed = if self.is_animated_page(*page) {
+                            Ok(false)
+                        } else {
+                            self.probe_suitable_bgra_cache_frame(*page)
+                        };
+                        match observed {
+                            Ok(true) => false,
+                            Err(L2ReadyUnavailable::Busy) => {
+                                waiting_for_l2 = true;
+                                false
+                            }
+                            Ok(false)
+                            | Err(L2ReadyUnavailable::Failed | L2ReadyUnavailable::Changed) => true,
+                        }
                     })
                     .map(|page| (side, page))
             })
             .collect::<Vec<_>>();
 
-        if request_sides.is_empty()
-            || request_sides.iter().any(|(_, request_page)| {
-                self.interactive_inflight_even_page == Some(*request_page)
-                    || self.interactive_inflight_odd_page == Some(*request_page)
-            })
-        {
-            return;
+        if waiting_for_l2 {
+            self.wake_after_l2_write();
+        }
+
+        let waits_for_decode = request_sides.iter().any(|(_, request_page)| {
+            self.interactive_inflight_even_page == Some(*request_page)
+                || self.interactive_inflight_odd_page == Some(*request_page)
+        });
+        if request_sides.is_empty() || waits_for_decode {
+            return waiting_for_l2;
         }
         let request = self.make_interactive_view_request(page, true);
         self.interactive_generation = self.interactive_generation.saturating_add(1);
         let generation = self.interactive_generation;
-        let group_id = self.active_nav_id;
+        let group_id = self.display_request_nav_id;
         let mut left_request_id = None;
         let mut right_request_id = None;
         for (side, request_page) in &request_sides {
@@ -2661,25 +2830,62 @@ impl ViewerDocument {
         self.pending_interactive_group = Some(InteractivePendingGroup {
             group_id,
             generation,
-            page_left,
-            page_right,
+            page_left: left_request_id.and(page_left),
+            page_right: right_request_id.and(page_right),
             left_request_id,
             right_request_id,
+            left_page_revision: page_left.map(|page| self.page_revision(page)),
+            right_page_revision: page_right.map(|page| self.page_revision(page)),
             left_result: None,
             right_result: None,
         });
+        waiting_for_l2
     }
 
-    fn absorb_interactive_partial(&mut self, result: ViewerResult) -> Option<ViewerResult> {
+    pub(super) fn retire_interactive_decode_page(&mut self, page: u32) {
         let Some(group) = self.pending_interactive_group.as_mut() else {
-            tracing::trace!(
-                "[interactive-group-drop] reason=missing_group req={} nav_id={}",
-                result.request_id,
-                result.nav_id
-            );
-            return None;
+            return;
         };
+        let request_id = if group.page_left == Some(page) {
+            group.page_left = None;
+            group.left_result = None;
+            group.left_request_id.take()
+        } else if group.page_right == Some(page) {
+            group.page_right = None;
+            group.right_result = None;
+            group.right_request_id.take()
+        } else {
+            return;
+        };
+        if let Some(id) = request_id {
+            self.requests.remove(&id);
+            self.clear_interactive_inflight_page(Some(page));
+        }
+        if self
+            .pending_interactive_group
+            .as_ref()
+            .is_some_and(|group| {
+                group.left_request_id.is_none() && group.right_request_id.is_none()
+            })
+        {
+            self.pending_interactive_group = None;
+            self.refresh_background_streaming();
+        }
+    }
 
+    fn clear_interactive_inflight_page(&mut self, page: Option<u32>) {
+        self.interactive_inflight_even_page = self
+            .interactive_inflight_even_page
+            .filter(|p| Some(*p) != page);
+        self.interactive_inflight_odd_page = self
+            .interactive_inflight_odd_page
+            .filter(|p| Some(*p) != page);
+    }
+
+    fn buffer_interactive_result(&mut self, result: ViewerResult) -> bool {
+        let Some(group) = self.pending_interactive_group.as_mut() else {
+            return false;
+        };
         if group.generation != self.interactive_generation {
             tracing::trace!(
                 "[interactive-group-drop] reason=generation req={} nav_id={} group_id={} result_generation={} current_generation={}",
@@ -2689,17 +2895,12 @@ impl ViewerDocument {
                 group.generation,
                 self.interactive_generation
             );
-            return None;
+            return false;
         }
 
-        let page = result.page_left.or(result.page_right);
+        let page;
         if group.left_request_id == Some(result.request_id) {
-            self.interactive_inflight_even_page = self
-                .interactive_inflight_even_page
-                .filter(|p| Some(*p) != page);
-            self.interactive_inflight_odd_page = self
-                .interactive_inflight_odd_page
-                .filter(|p| Some(*p) != page);
+            page = group.page_left;
             tracing::trace!(
                 "[interactive-page-done] group_id={} generation={} request_id={} page={:?} side=left decode_ms={} worker={}",
                 group.group_id,
@@ -2711,12 +2912,7 @@ impl ViewerDocument {
             );
             group.left_result = Some(result);
         } else if group.right_request_id == Some(result.request_id) {
-            self.interactive_inflight_even_page = self
-                .interactive_inflight_even_page
-                .filter(|p| Some(*p) != page);
-            self.interactive_inflight_odd_page = self
-                .interactive_inflight_odd_page
-                .filter(|p| Some(*p) != page);
+            page = group.page_right;
             tracing::trace!(
                 "[interactive-page-done] group_id={} generation={} request_id={} page={:?} side=right decode_ms={} worker={}",
                 group.group_id,
@@ -2734,12 +2930,28 @@ impl ViewerDocument {
                 result.nav_id,
                 group.group_id
             );
-            return None;
+            return false;
         }
 
+        self.clear_interactive_inflight_page(page);
+        true
+    }
+
+    fn take_interactive_results(
+        &mut self,
+        deferred_pages: &[u32],
+    ) -> Option<(ViewerResult, [Option<u32>; 2])> {
+        let revisions = &self.page_revisions;
+        let group = self.pending_interactive_group.as_mut()?;
         let left_done = group.left_request_id.is_none() || group.left_result.is_some();
         let right_done = group.right_request_id.is_none() || group.right_result.is_some();
-        if !left_done || !right_done {
+        if !left_done
+            || !right_done
+            || [group.page_left, group.page_right]
+                .into_iter()
+                .flatten()
+                .any(|page| deferred_pages.contains(&page))
+        {
             return None;
         }
 
@@ -2749,17 +2961,47 @@ impl ViewerDocument {
             .as_ref()
             .map(|v| v.decode_ms)
             .unwrap_or(0);
-        let left = group.left_result.take();
-        let right = group.right_result.take();
+        let take_current = |result: Option<ViewerResult>,
+                            page: Option<u32>,
+                            revision: Option<u64>| {
+            result.filter(|result| {
+                if result.cancelled {
+                    return false;
+                }
+                let current = page.map(|page| revisions.get(&page).copied().unwrap_or_default());
+                current == revision && result.page_left.or(result.page_right) == page
+            })
+        };
+        let left = take_current(
+            group.left_result.take(),
+            group.page_left,
+            group.left_page_revision,
+        );
+        let right = take_current(
+            group.right_result.take(),
+            group.page_right,
+            group.right_page_revision,
+        );
+        let failed_pages = [
+            group
+                .page_left
+                .filter(|_| left.as_ref().is_some_and(|result| result.error.is_some())),
+            group
+                .page_right
+                .filter(|_| right.as_ref().is_some_and(|result| result.error.is_some())),
+        ];
         let merged = match (left, right) {
             (Some(mut l), Some(r)) => {
                 if l.right.is_none() {
                     l.right = r.left;
+                    l.right_content_identity = r.left_content_identity;
+                    l.right_is_animation_ready = r.left_is_animation_ready;
                     l.right_orig_w = r.left_orig_w;
                     l.right_orig_h = r.left_orig_h;
                     l.right_is_animation_stream = r.left_is_animation_stream;
                     l.right_stream_exhausted = r.left_stream_exhausted;
                 }
+                l.error = l.error.or(r.error);
                 l.decode_ms = l.decode_ms.saturating_add(r.decode_ms);
                 l.queue_wait_ms = l.queue_wait_ms.max(r.queue_wait_ms);
                 l.page_left = group.page_left;
@@ -2782,6 +3024,9 @@ impl ViewerDocument {
                 r.left_is_animation_stream = false;
                 r.left_stream_exhausted = false;
                 r.right = right_frames;
+                r.right_content_identity = r.left_content_identity.take();
+                r.right_is_animation_ready = r.left_is_animation_ready;
+                r.left_is_animation_ready = false;
                 r.right_orig_w = right_orig_w;
                 r.right_orig_h = right_orig_h;
                 r.right_is_animation_stream = right_is_animation_stream;
@@ -2790,7 +3035,10 @@ impl ViewerDocument {
                 r.page_right = group.page_right;
                 r
             }
-            (None, None) => return None,
+            (None, None) => {
+                self.pending_interactive_group = None;
+                return None;
+            }
         };
         tracing::trace!(
             "[interactive-group-commit] group_id={} generation={} nav_id={} left_decode_ms={} right_decode_ms={} total_decode_ms={}",
@@ -2803,7 +3051,7 @@ impl ViewerDocument {
         );
 
         self.pending_interactive_group = None;
-        Some(merged)
+        Some((merged, failed_pages))
     }
 
     fn background_cache_bytes(&self) -> usize {
@@ -2813,7 +3061,7 @@ impl ViewerDocument {
             .unwrap_or_default()
     }
 
-    fn refresh_background_streaming(&mut self) {
+    pub(super) fn refresh_background_streaming(&mut self) {
         if self.viewport_reconcile_pending {
             return;
         }
@@ -3409,34 +3657,15 @@ impl ViewerDocument {
                     break;
                 };
                 drained_interactive_result = true;
-                let result_kind = result.kind;
-
-                let result_pages = self
-                    .pending_interactive_group
-                    .as_ref()
-                    .map(|group| [group.page_left, group.page_right])
-                    .unwrap_or([result.page_left, result.page_right]);
                 let handled = self.accept_result(result, &mut outcome);
+
                 handled_interactive |= handled;
-                if handled
-                    && result_kind == ViewerResultKind::Display
-                    && self.pending_interactive_group.is_none()
-                    && result_pages
-                        .into_iter()
-                        .flatten()
-                        .any(|page| self.errors.contains_key(&page))
-                {
-                    outcome.display_error = true;
-                }
                 drained = drained.saturating_add(1);
             }
             if drained == 0 {
                 break;
             }
         }
-        outcome.requeue_visible |= drained_interactive_result
-            && self.pending_interactive_group.is_none()
-            && self.current != self.requested_current;
         if handled_interactive {
             outcome.changed = true;
         }
@@ -3453,7 +3682,6 @@ impl ViewerDocument {
         outcome.changed |= spad_updated;
         outcome.requeue_visible |= spad_updated
             && (self.displayed_current.is_none() || self.displayed_current == Some(self.current));
-        outcome.requeue_visible |= outcome.display_error && self.current != self.requested_current;
         let cache_revision = self.l2_ready_revision();
         if let Some(revision) = cache_revision
             && revision != self.last_l2_cache_revision
@@ -3476,6 +3704,7 @@ impl ViewerDocument {
                 }
                 Err(TryLockError::Poisoned(_)) => None,
             };
+
             if let Some(page_keys) = page_keys {
                 let previous_page_keys = std::mem::replace(&mut self.l2_page_keys, page_keys);
                 let changed_pages = previous_page_keys
@@ -3507,22 +3736,28 @@ impl ViewerDocument {
                 for page in &changed_pages {
                     self.refresh_ready_page(*page);
                 }
-                let visible_pages = self.display_pages();
-                let visible_end = visible_pages
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or_else(|| self.visible_current());
+
+                let visible_pages = self.active_display_pages();
+                let latest_pages = self.display_pages();
+                let latest_end = latest_pages.iter().copied().max().unwrap_or(self.current);
                 let relevant_pages = visible_pages
                     .iter()
                     .copied()
                     .chain(self.visible_pages())
-                    .chain(self.desired_future_pages(&visible_pages, visible_end))
+                    .chain(latest_pages.iter().copied())
+                    .chain(self.desired_future_pages(self.current, &latest_pages, latest_end))
                     .collect::<HashSet<_>>();
-                if changed_pages
-                    .iter()
-                    .any(|page| relevant_pages.contains(page))
-                {
+                if changed_pages.iter().any(|page| {
+                    relevant_pages.contains(page)
+                        && self.l2_page_keys.get(page).is_some_and(|current| {
+                            current.iter().any(|(key, revision)| {
+                                previous_page_keys
+                                    .get(page)
+                                    .and_then(|previous| previous.get(key))
+                                    != Some(revision)
+                            })
+                        })
+                }) {
                     outcome.changed = true;
                 }
                 self.last_l2_cache_revision = revision;
@@ -3537,10 +3772,15 @@ impl ViewerDocument {
         self.wake_rx.take()
     }
 
-    fn result_is_on_current_navigation_path(&self, result: &ViewerResult) -> bool {
+    pub(super) fn display_request_is_on_path(&self, result_page: u32) -> bool {
+        if result_page == self.current {
+            return true;
+        }
+        if self.navigation_mode != NavigationMode::FollowLatest {
+            return false;
+        }
         let displayed_page = self.displayed_current.unwrap_or(self.requested_current);
         let target_page = self.current;
-        let result_page = result.view_idx;
         if target_page >= displayed_page {
             result_page >= displayed_page && result_page <= target_page
         } else {
@@ -3750,7 +3990,7 @@ impl ViewerDocument {
 
     fn prune(&mut self) {
         let center = self.current;
-        let target_pages = self.display_pages();
+        let target_pages = self.active_display_pages();
         let visible_pages = self.visible_pages();
         let mut held_pages = target_pages
             .iter()
@@ -3822,16 +4062,6 @@ impl ViewerDocument {
             (page_label(*pages.first()?)?, page_label(*pages.get(1)?)?)
         };
         Some(format!("{left} / {right}"))
-    }
-
-    pub fn commit_target_display(&mut self) {
-        if self.displayed_current != Some(self.current) {
-            self.displayed_current = Some(self.current);
-            self.requested_current = self.current;
-            self.navigation_mode = NavigationMode::Sequential;
-            self.visible_commit_pending = true;
-            self.refresh_background_streaming();
-        }
     }
 
     fn bump_page_revision(&mut self, page: u32) {

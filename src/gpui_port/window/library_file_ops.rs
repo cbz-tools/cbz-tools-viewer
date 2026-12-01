@@ -1226,7 +1226,12 @@ impl LibraryWindow {
         self.run_external_tool_with_paths(index, target_paths, cx);
     }
 
-    pub(super) fn run_external_tool_with_paths(
+    pub(super) fn run_external_tool_for_selection(&mut self, index: usize, cx: &mut Context<Self>) {
+        let target_paths = self.archive_paths_at_visible_indices(&self.model.effective_selection());
+        self.run_external_tool_with_paths(index, target_paths, cx);
+    }
+
+    fn run_external_tool_with_paths(
         &mut self,
         index: usize,
         target_paths: Vec<PathBuf>,
@@ -1240,6 +1245,9 @@ impl LibraryWindow {
         let Some(tool) = self.app_settings.external_tools.get(index).cloned() else {
             return;
         };
+        if !enabled_external_tool_indices(&self.app_settings).contains(&index) {
+            return;
+        }
         let Some(target_path) = target_paths.first().cloned() else {
             self.status = "Select one or more books first".into();
             cx.notify();
@@ -1261,12 +1269,14 @@ impl LibraryWindow {
             accepted_at: Instant::now(),
         };
         if self.external_worker.request(request) {
+            self.external_tool_feedback = None;
             self.external_tool_running = Some(ExternalToolRunning {
                 request_id,
                 tool_index: index,
                 tool_name: tool.name.clone(),
                 path: target_path,
                 background: tool.background,
+                tool_config_epoch: self.external_tool_config_epoch,
             });
             self.status = format!("{} running", tool.name);
         } else {

@@ -14,8 +14,8 @@ SPADの非圧縮画素はBGRA8契約に従う。画素の生成境界は [ImageP
 | SPAD Result Receiver | UI thread | side別result drain | `try_recv_spad_next()`, `try_recv_spad_prev()` |
 | Early-start Threshold | ViewerDocument preparation / RAM ViewerModel | 本の準備時に媒体別閾値を解決し、Viewer session内で引き継ぐ | `ViewerDocument::open`, `prepare_spad_storage`, `spad_early_start_threshold_percent()`, `inherit_spad_early_start_threshold()` |
 | Ready Scratchpad | RAM | promotion候補のBGRA8 | `ready_pages`, `SpadReadyPage` |
-| Promotion | UI thread | 本移動後のL1 Future化 | `take_spad_ready_pages_for_target()`, `promote_spad_ready_pages_to_l1_future()` |
-| L1 Future | VRAM | promotion先 | `GpuWarmupCache` |
+| Promotion | UI thread / background executor | 本移動後に適合画素を共通生成経路へ渡す | `take_spad_ready_pages_for_target()`, `promote_spad_ready_pages_to_l1_future()` |
+| L1 Future | RAM / UI thread | 生成したRenderImageの保持 | `L1FrameStore::warmup_frames` |
 
 以降は、本文を簡潔にするため次のショートネームを使用する。
 
@@ -23,7 +23,7 @@ SPADの非圧縮画素はBGRA8契約に従う。画素の生成境界は [ImageP
 SpadTargetState          -> Target
 SpadTargetLayoutHint     -> Target layout hint
 SpadResolvedDecodeTarget -> Resolved decode target
-GpuWarmupCache           -> L1 Future
+L1FrameStore::warmup_frames -> L1 Future
 ```
 
 ---
@@ -278,14 +278,33 @@ target pathが一致するReady BGRA8を取り出す
     ↓
 新しい表示条件でRenderSignature / DisplayRequirementを検証
     ↓
-適合するものだけL1 Futureへinsert
+適合するものをViewer Coordinatorの共通RenderImage要求へ渡す
+    ↓
+background workerでRenderImage生成
+    ↓
+UI threadで現在性・候補順位・容量を再検証
+    ↓
+表示対象なら確定前保持 → 表示確定 → Historyの順、未来なら現行planに従いL1 Futureへinsert
     ↓
 不適合はdropし、通常decodeへfallback
 ```
 
 SPAD targetが持つpage_count hintは、新ViewerStateの`persistent.page_count`が未確定の場合に採用できる。採用時はspread snapshotをinvalidateする。
 
-SPAD結果はL2 Cacheへ入れない。本移動前にL1へTexture insertしない。Texture管理はpromotion後のL1 Futureの責務である。
+SPAD結果はL2 Cacheへ入れない。本移動前にL1へTexture insertしない。Next/Prev専用decode workerは従来どおりBGRA8 Readyまでを担当し、`RenderImage`生成・Texture化をしない。SPAD Readyを本移動後に共通Viewer画像生成Workerへ渡す。初期表示ページのpromotionも同期変換せず、この共通経路を使う。
+
+promotion要求にはrequest ID、document session/open generation/document generation、page、signature、content revision、現在の`DisplayRequirement`、max texture sideを対応付ける。本移動後のSPAD target path・generation・pageと表示適合をUIで再確認してから要求し、Worker完了後も同じ条件と現在表示/Future候補を再確認する。nav_id単独で画像を無効化しない。未開始promotionがVisibleになればVisible優先でdispatchし、同一画素のFuture要求と二重生成しない。Visible需要がないときはFuture候補順位・容量を再計算し、開始時の古い退避計画を流用しない。
+
+`pending_spad_promotions`が本移動後のReady source Arcを保持し、実行中WorkerはそのArcを共有してRenderImageを生成する。表示要求に適合するpending SPAD sourceはDecode要求を省くがL1 GPU hitとしては計上しない。非同期要求キューへ画素を複製して保管しない。採用時はsource Arcをpendingから外す。cancel・stale時はWorker側の一時参照/出力を解放し、現在も有効なSPAD sourceは再要求に備えて保持する。Visible生成失敗時はpending sourceを外して既存decode fallbackを起動する。Viewer終了ではpending sourceと未採用結果を解放する。SPAD Ready・target budget・side別worker数・予約容量は変更しない。
+
+SPAD由来のVisible RenderImageは通常画像と同じ`PendingVisibleDisplay`へ渡す。左右が揃えばsnapshotが所有し、その後に適格な画像をHistoryへ登録する。本移動前のTexture化禁止、SPADのBGRA予算、通常decode fallbackを維持する。SPADのBGRAを解放した後も、現snapshotの画像identityが適合していればrefreshは同じArcを使う。Visible失敗は該当SPAD sourceを解除し、通常の需要解決で代替画像・decode fallbackを選ぶ。代替が終端した場合は既存の表示エラー／retained表示契約に従う。Future-only・stale・cancelledは現在表示エラーにしない。
+
+本移動後のSPAD Readyの現在性を実行中表示需要と照合する。本移動・条件失効時は旧需要へ採用せず、現在の需要でSPADが使えない場合は既存通常decodeへ進む。
+
+SPAD Readyは本移動後にだけ生成する。現行本の世代・物理ページ・署名・content revisionを開始と採用で検証する。最新目標または実行中の表示が必要とするsourceをFuture計画の絞り込みで退役させない。候補外となったFutureは現行計画に従って解放し、Visible fallbackは従来どおりとする。
+
+適合SPADを即時Decodeと独立して昇格する。静止画が確保できた側の旧Decodeを解放し、SPAD生成が失敗した場合は所有中のDecode結果または通常decode fallbackを使う。
+
 
 ---
 

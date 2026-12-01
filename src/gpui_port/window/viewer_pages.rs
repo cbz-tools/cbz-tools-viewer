@@ -13,18 +13,6 @@ impl ViewerWindow {
         let language = self.app_settings.ui_language;
         let retained_book_display = prepared.retained_book_display;
         if self.document.is_none() && !retained_book_display {
-            self.l1_frames.pending_frame_drops.extend(
-                self.l1_frames
-                    .visible_oversize_frames
-                    .drain()
-                    .map(|(_, (_, image))| image),
-            );
-            self.l1_frames.pending_frame_drops.extend(
-                self.l1_frames
-                    .unkeyed_visible_frames
-                    .drain()
-                    .filter_map(|(_, fallback)| fallback.image),
-            );
             self.clear_canvas_snapshot(window, cx);
             if let Some(error) = self.open_error.as_ref() {
                 return Self::page_error_view(error, language, cx);
@@ -33,7 +21,6 @@ impl ViewerWindow {
         }
 
         let target_error = prepared.target_error.clone();
-        let target_ready = prepared.target_ready;
         let pending_placeholder_visible = prepared.pending_placeholder_visible;
         let leading_cover_blank = prepared.leading_cover_blank;
         let direction = prepared.direction;
@@ -43,7 +30,7 @@ impl ViewerWindow {
             .map(|page| page.page)
             .collect::<Vec<_>>();
         if !retained_book_display {
-            self.prune_visible_oversize_frames(&display_page_ids, window);
+            self.prune_animation_visible_frames(&display_page_ids, window);
         }
 
         let has_visible_content = display_pages.iter().any(|page| page.image.is_some());
@@ -113,12 +100,8 @@ impl ViewerWindow {
             })
             .collect::<Vec<_>>();
 
-        let warmups = if !retained_book_display
-            && !self.viewport_transition_active()
-            && target_ready
-            && !pending_placeholder_visible
-        {
-            self.warmup_canvas_snapshots(&display_page_ids, &mut canvas_retained_image_ids)
+        let warmups = if self.can_paint_future() {
+            self.warmup_canvas_snapshots(&mut canvas_retained_image_ids)
         } else {
             Vec::new()
         };
@@ -198,28 +181,29 @@ impl ViewerWindow {
 
     fn warmup_canvas_snapshots(
         &self,
-        visible_pages: &[u32],
         canvas_retained_image_ids: &mut HashSet<usize>,
     ) -> Vec<ViewerCanvasWarmup> {
-        if visible_pages.is_empty()
-            || self
-                .document
-                .as_ref()
-                .is_none_or(|document| document.has_visible_animation(visible_pages))
-        {
+        let Some(document) = self.document.as_ref() else {
             return Vec::new();
-        }
-        let source = self
-            .document
-            .as_ref()
-            .map(|document| document.path.clone())
-            .unwrap_or_else(|| self.source.clone());
+        };
+        let Some(latest_end) = document.display_pages().into_iter().max() else {
+            return Vec::new();
+        };
+        let active_pages = document.active_display_pages();
+        let displayed_pages = document.visible_pages();
+        let source = document.path.clone();
         let mut warmups = Vec::new();
         for (frame_key, image) in self.l1_frames.warmup_frames.iter() {
-            if self
-                .l1_frames
-                .painted_warmup_image_ids
-                .contains(&image.id.0)
+            if frame_key.page <= latest_end
+                || active_pages.contains(&frame_key.page)
+                || displayed_pages.contains(&frame_key.page)
+                || !frame_key
+                    .render_signature
+                    .is_suitable_for(document.display_requirement(frame_key.page))
+                || self
+                    .l1_frames
+                    .painted_warmup_image_ids
+                    .contains(&image.id.0)
             {
                 continue;
             }

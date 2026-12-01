@@ -191,6 +191,7 @@ impl ViewerCanvas {
                     0,
                     false,
                 );
+
                 match result {
                     Ok(()) if retrying || future_frame_key.is_some() => {
                         let viewer = viewer.clone();
@@ -589,8 +590,8 @@ impl Render for ViewerCanvas {
             .flex()
             .justify_center()
             .items_center()
-            .children(warmup_elements)
             .children(page_elements)
+            .children(warmup_elements)
             .children(input.pending_placeholder_visible.then(|| {
                 div()
                     .absolute()

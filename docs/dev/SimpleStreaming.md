@@ -8,22 +8,25 @@
 |---|---|---|---|
 | L2 | RAM | Policy | `SimpleStreamingCachePolicy` |
 | L2 | RAM | Planner | `StreamingCachePlanner` |
-| L2 | RAM | Manager | `ViewerWorkerManager` |
+| L2 | RAM | Manager | `ViewerWorkerManagerHandle`、`worker_manager_loop()` |
 | L2 | RAM | Cache | `BgraPageCache` |
-| L1 | VRAM | Warmup Planner | `plan_gpu_warmup()` |
-| L1 | VRAM | Future | `GpuWarmupCache` |
-| L1 | VRAM | History | `GpuTextureHistory` |
+| L1 | RAM / UI thread | Warmup Planner | `plan_gpu_warmup()` |
+| L1 | RAM / UI thread | Future | `L1FrameStore::warmup_frames` |
+| L1 | RAM / UI thread | History | `L1FrameStore::history_frames` |
+| GPU | VRAM | Texture residency and upload | GPUI Sprite Atlas、`paint_image()` / `drop_image()` |
+| Viewer | RAM / background executor | Still-image RenderImage Coordinator / workers | `ImageGenerationCoordinator`、`render_image_shared_cancellable()` |
 
 以降は、本文を簡潔にするため次のショートネームを使用する。
 
 ```text
 SimpleStreamingCachePolicy → Policy
 StreamingCachePlanner      → Planner
-ViewerWorkerManager        → Manager
+ViewerWorkerManagerHandle  → Manager
 BgraPageCache              → Cache
 plan_gpu_warmup()           → Warmup Planner
-GpuWarmupCache             → Future
-GpuTextureHistory          → History
+L1FrameStore::warmup_frames → Future
+L1FrameStore::history_frames → History
+ImageGenerationCoordinator → RenderImage generation Coordinator
 ```
 
 ---
@@ -37,7 +40,7 @@ L2
     RAM上のBGRA8 Cache
         ↓
 L1
-    VRAM上のGPU Texture Cache
+    アプリ管理のRenderImageキャッシュと、GPUIのSprite Atlas
 ```
 
 の2層で構成される。
@@ -60,7 +63,7 @@ Future
 History
 ```
 
-によって、表示前後のGPU TextureをVRAM上に保持する。
+によって、表示前後に再利用する`RenderImage`を管理する。描画時のGPU TextureはSprite Atlasが準備する。
 
 ---
 
@@ -68,7 +71,7 @@ History
 
 ```text
 L1
-    VRAM上のGPU Texture Cache
+    アプリ管理のRenderImageキャッシュと、GPUIのSprite Atlas
 
 L2
     RAM上のBGRA8 Cache
@@ -83,9 +86,36 @@ CPUデコード結果が直接表示に使われるinteractive経路は存在す
 
 Visible spreadのAnimation stream requestは左右を分離し、既存の`interactive-even` / `interactive-odd` workerでside別に処理する。左右は独立してin-flight / refillでき、left/right barrierは設けない。初回display start synchronizationは別責務であり、左右の初回チャンクがdisplay commitまでに揃った場合だけ同一baselineを共有する。UI側の`RenderImage`生成とtexture uploadはUI threadで行う。Animation全体をUI thread外へ移すものではない。WebPは`WebpAnimFrameSource`（`webp-anim`）、GIFは`GifAnimFrameSource`（`zengif`）を使う。
 
+### Viewer静止画の非同期RenderImage生成
+
+Viewer Coordinatorは静止画の画像生成要求、要求ID、世代照合、L1登録、結果採用・破棄を所有する。共通生成Workerは `FrameData` のBGRA8、`max_texture_side`、取消フラグを受け取り、CPU上の`RenderImage`を構築して結果を返す。WorkerからDocument、L1/L2、SPAD、Window/App、表示状態を変更しない。処理はViewer Entityの既存`background_spawn` / `WeakEntity::update`イベント経路を使い、完了待ち・定期poll・render起点の通知を追加しない。
+
+ViewerごとにVisible 1実行枠とFuture 1実行枠を設ける。Visibleは入力応答と現在表示の確定を優先し、別枠のFuture生成を待たない。同一画像はdocument session/open generation/document generation、page、`PageRenderSignatureKey`、content revision、`DisplayRequirement`適合、max texture sideで相関し、`nav_id`だけでは失効させない。Future生成中に同じ画像がVisibleになった場合は同じ要求をVisible優先へ引き継ぎ、二重生成しない。Visible需要のないFutureは、現在のPlanner候補が変われば未開始要求を置換し、実行中なら協調cancelする。
+
+各ViewerのWorker一時RAM予約は合計256 MiBとする。入力画素byte数と同量の出力bufferを加えた2倍で保守的に予約し、`Arc::try_unwrap`によるmoveでは実使用量が小さくなる。キューは最大1件の最新Visible需要と1件の最新Future候補を識別情報だけで保持し、画素Arcを持たない。実行中はWorkerが既存L2/SPAD ownerと入力Arcを共有し、sourceの寿命は採用・破棄まで続く。通常予算内なら2実行枠を使う。予算を超える単一の有効画像も表示/補充を妨げないため、他の生成がないときに限り1件を排他的に実行する。その例外の予約上限は1静止ページの入力＋出力、すなわち実際の`max_texture_side`をSとした `8 × S²` bytes以下（BGRA8・1 frame/page）。より大きい画像が実装上のtexture上限内ならその実寸で同じ式を使い、texture上限超過は既存エラー経路で失敗する。別画像のVisible開始に必要な予約が通常RAM予算を超える場合、実行中のFutureに協調cancelを要求できる。borrowedコピーは8 MiB以下のchunk境界で取消を確認し、結果受領時に枠と予約を返す。完成Futureは、Visible枠が空いていて、その予約の解放でVisibleが通常または大画像排他条件を満たす場合だけ優先破棄する。
+
+要求状態は`queued → running → completed → adopted / dropped`、および`running → cancelling → released`とする。開始・完了・失敗・cancel確認の占有はrequest IDごとに追跡する。古い結果は自分のrequest IDの枠だけを解放し、現在の表示需要・signature・revision・texture上限を再検証し、Visibleは表示確定前保持に採用する。Future-onlyは現在の候補順位と容量が許せばFutureに登録する。完了未採用の出力bufferもWorker予約内に数え、採用・破棄まで保持する。L1 hitは既存RenderImageを即時再利用し、L2 hit/new decodeの画素所有権は既存どおりmoveまたはcopyする。L2はBGRA8 Cacheのままで、L2 eviction後もWorkerが持つArcの参照期間だけ入力画素が残る点を予約に含める。見開きは各物理pageを順次要求し、片側hitを保持してmiss側を処理する。L1容量を超えるVisible画像も同じ表示所有権で保持する。
+
+初回・移動・refreshは共通のVisible需要を解決する。現在の `ViewerDisplaySnapshot` に適合する静止画があれば同一RenderImage IDを使い、GPU cache hit相当とする。適合判定はsession/open/document generation、現在の表示位置と物理page、page revision、max texture side、signatureとDisplayRequirement、取得できるcontent revisionを照合する。L2からsourceが退避しても既知の画像identityは有効とし、異なるcontent revisionまたはより適合するsourceを観測した場合は再解決する。改善のための生成だけが失敗した場合は、適合する表示を維持する。content revisionを得られない画像は、ページrevisionと表示条件に加えて元BGRAの弱参照で同一性を照合する。利用できるcontent revisionは元BGRAと同じL2参照から取得する。過去のsnapshotは再訪用のcacheにしない。
+
+`PendingVisibleDisplay`はHistory / Futureのresident entryでも新しい永続cacheでもない。生成Worker予約は入力BGRA＋出力bufferを計上し、完了画像の所有権をholdへ移した時点で対応requestの予約を解除する。holdの出力byte数は`RenderImage.id`単位で重複排除し、同じArcをHistoryやsnapshotが参照しても画素bufferを複製・二重加算しない。静止1 pageの出力は各`S=max_texture_side`に対して`4 × S²` bytes以下、2 page合計は`8 × S²` bytes以下とする。holdは最大2 page・このbyte上限で閉じ、Workerの256 MiB生成予約には含めない。従って表示保証用holdが次pageの生成予約を塞がない。History/Future予算・LRU・保持方針は変えず、既存entryが退避された場合はhold参照中の`pending_frame_drops`をpin扱いにする。
+
+History/Future hitはpeekし、必要な生成結果と合わせて`PendingVisibleDisplay`で左右を確保する。需要変更時は対応する物理pageごとに適合性を評価し、片側だけの変更で有効な反対側を捨てない。左右が揃えばsnapshotへ移管し、その後に新規画像のHistory登録、Future昇格、History hitのtouchを行う。Historyの登録拒否やLRU退避は正常系であり、oversize・unkeyedの静止画も同じ表示所有権で保持する。refreshではページ移動の副作用を再実行しない。
+
+Future completion後は当初の退避計画を実行せず、現行需要・候補順位・容量・History/Future状態から再計画する。現行候補に適合する結果を採用し、表示へ引き継げる既存結果は同じ実行枠で継続し、用途を失った出力は解放する。SPAD Readyも本移動後だけ同じ生成経路へ移し、SPAD/通常L2双方にseedしない。SPAD表示生成が失敗した場合はpending sourceを解除して既存通常decode fallbackへ進み、Futureのみの失敗は現在表示エラーにしない。
+
+初回・移動・刷新で共通の需要解決処理を用いる。生成reject・Worker failure・source消失時は適合するsnapshot/L1または代替sourceを再解決する。既存の失敗抑止と通常decode fallbackで有限に進め、表示不能なら理由とpageを現在需要に記録して既存の表示エラー・retained表示契約へ接続する。終端で不要なholdを解放し、生成予約は結果のrequest ID単位で解放する。Future-only・stale・cancelledを表示エラーにせず、新しい需要は再試行できる。Worker結果・設定変更・既存animationイベントで進め、固定pollやrender起点の再要求を追加しない。
+
 ---
 
 # L2：RAM BGRA8 Cache
+
+
+`current` を入力直後に更新する最新目標、`requested_current` をDecodeとRenderImage生成が共有する実行中の表示位置、`ViewerDisplaySnapshot` を確定表示とする。同方向のFollowLatestで確定位置から最新目標への経路内にある実行中の見開きは継続し、待機は最新目標1件に集約する。L1完全hitは最新目標を即時解決できる。反転、Exact（端ジャンプやスライダー）、本・表示条件の変更では旧要求の所有権を失効させる。Decode結果は要求・見開き・寸法等を照合し、表示画像は既存の世代・署名・revision条件を満たしてから左右一体で確定する。中間確定や失敗後は最新目標を解決する。中間失敗を最新目標のエラーにせず、placeholderの条件とタイミングを維持する。
+
+最新目標の物理見開きをFuture計画の基準とし、物理増加方向だけを選ぶ。現在表示と実行中の見開きを新規Future候補から除き、最新目標・実行中の見開きに使える既存Futureは現予算の内数として保護する。Ready画素は同一本・同一documentと実cache revisionで照合し、入力だけで変わるWorker計画世代と分離する。Ready入力と候補を開始直前および完了・L1採用時に再検証する。旧キューは新計画の選択候補である場合だけ開始し、完成済みの有効候補は現在の優先候補を妨げない空き容量があれば採用できる。需要変更、Ready更新、生成・取消の完了で再評価する。
+
+即時Decodeの所有権と各物理ページの画像準備を分離する。Decode待ち中もL1、SPAD、適合L2 Readyと生成結果を側ごとに解決する。L2 Busyはmissにせず既存cache wakeで再評価する。即時Decodeをenqueueする時点でも物理ページごとにReady／Miss／Busy／Failedを判定し、Busy側だけを保留する。Miss側とFailed時は既存のDecode経路へ進む。表示fallbackで再確認してBusyだった場合も、cache write wakeを待つ需要として扱う。生成中の同じ側のDecode結果は既存groupに待避し、生成不成立時は代替に戻す。確定可能な静止画を確保した側のDecode所有権だけを外し、残る側を継続する。両側が揃い次第に表示を確定し、旧Decodeの結果で確定表示を変更しない。
 
 ## 画素形式と供給境界
 
@@ -355,11 +385,11 @@ completion admission のdropは別扱いであり、`TooLargeForBgBgra` には�
 
 ---
 
-# L1：VRAM GPU Texture Cache
+# L1：RenderImageとSprite Atlas
 
 ## 概要
 
-L1は、表示用GPU Textureを保持する層である。
+L1は表示再利用用の`RenderImage`を保持する。GPU Textureの割当・再利用は描画時にGPUIのSprite Atlasが管理する。
 
 責務を二つに分ける。
 
@@ -371,7 +401,7 @@ History
     表示済みページ
 ```
 
-両者は同じGPU Textureを保持するが、用途は異なる。
+両者は同じ`RenderImage`を再利用できる。
 
 ---
 

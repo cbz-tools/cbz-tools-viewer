@@ -14,7 +14,7 @@ use lru::LruCache;
 
 use crate::domain::viewer_policy::working_set::{GpuTextureEntrySnapshot, PageRenderSignatureKey};
 
-use super::{AnimationVisibleFrameKey, GpuUploadFailureKey, L1FrameRevision, UnkeyedVisibleFrame};
+use super::{AnimationVisibleFrameKey, GpuUploadFailureKey, L1FrameRevision};
 
 type GpuWarmupConversionInput = (u64, u64, (u32, u32), u64, u64);
 
@@ -24,9 +24,6 @@ pub(super) struct L1FrameStore {
     pub(super) history_entry_snapshots: Vec<GpuTextureEntrySnapshot>,
     pub(super) warmup_entry_snapshots: Vec<GpuTextureEntrySnapshot>,
     pub(super) painted_warmup_image_ids: HashSet<usize>,
-    pub(super) visible_oversize_frames:
-        HashMap<PageRenderSignatureKey, (L1FrameRevision, Arc<RenderImage>)>,
-    pub(super) unkeyed_visible_frames: HashMap<u32, UnkeyedVisibleFrame>,
     pub(super) animation_visible_frames: HashMap<u32, (AnimationVisibleFrameKey, Arc<RenderImage>)>,
     pub(super) pending_frame_drops: Vec<Arc<RenderImage>>,
     pub(super) history_frame_cost: HashMap<PageRenderSignatureKey, usize>,
@@ -52,8 +49,6 @@ impl L1FrameStore {
             history_entry_snapshots: Vec::new(),
             warmup_entry_snapshots: Vec::new(),
             painted_warmup_image_ids: HashSet::new(),
-            visible_oversize_frames: HashMap::new(),
-            unkeyed_visible_frames: HashMap::new(),
             animation_visible_frames: HashMap::new(),
             pending_frame_drops: Vec::new(),
             history_frame_cost: HashMap::new(),

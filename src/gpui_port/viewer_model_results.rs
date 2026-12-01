@@ -3,16 +3,17 @@ use super::*;
 impl ViewerDocument {
     pub(super) fn accept_result(
         &mut self,
-        mut result: ViewerResult,
+        result: ViewerResult,
         outcome: &mut ViewerPollOutcome,
     ) -> bool {
         let is_animation_request = !matches!(result.request_kind, ViewerRequestKind::Display);
         let Some(page) = self.requests.remove(&result.request_id) else {
             return false;
         };
-        if is_animation_request {
-            outcome.animation_recheck = true;
+        if !is_animation_request {
+            return self.buffer_interactive_result(result);
         }
+        outcome.animation_recheck = true;
 
         let animation_request_kind = if is_animation_request {
             let Some(request_slot) = self
@@ -36,94 +37,60 @@ impl ViewerDocument {
                 result.nav_id,
                 result.worker
             );
-            if is_animation_request {
-                if let Some(stream) = self.animations.get_mut(&page) {
-                    stream.defer_retry(Instant::now());
-                }
-            } else if result.kind == ViewerResultKind::Display {
-                let cancelled_group =
-                    self.pending_interactive_group
-                        .as_ref()
-                        .is_some_and(|group| {
-                            group.left_request_id == Some(result.request_id)
-                                || group.right_request_id == Some(result.request_id)
-                        });
-                if cancelled_group {
-                    if let Some(group) = self.pending_interactive_group.take() {
-                        for request_id in [group.left_request_id, group.right_request_id]
-                            .into_iter()
-                            .flatten()
-                        {
-                            self.requests.remove(&request_id);
-                        }
-                    }
-                    self.interactive_inflight_even_page = None;
-                    self.interactive_inflight_odd_page = None;
-                    outcome.requeue_visible = true;
-                }
+            if let Some(stream) = self.animations.get_mut(&page) {
+                stream.defer_retry(Instant::now());
             }
             outcome.changed = true;
             return true;
         }
 
-        if result.kind == ViewerResultKind::Display
-            && !is_animation_request
-            && self.pending_interactive_group.is_some()
-        {
-            let Some(merged) = self.absorb_interactive_partial(result) else {
-                return true;
-            };
-            result = merged;
-        }
-        if is_animation_request {
-            return self.accept_animation_result(page, result, animation_request_kind);
-        }
+        self.accept_animation_result(page, result, animation_request_kind)
+    }
+
+    pub(in crate::gpui_port) fn apply_buffered_interactive_results(
+        &mut self,
+        deferred_pages: &[u32],
+        outcome: &mut ViewerPollOutcome,
+    ) {
+        let previously_pending = self.pending_interactive_group.is_some();
+        let Some((mut result, failed_pages)) = self.take_interactive_results(deferred_pages) else {
+            outcome.requeue_visible |=
+                previously_pending && self.pending_interactive_group.is_none();
+            return;
+        };
+        outcome.changed = true;
         if result.kind == ViewerResultKind::Display {
             self.adopt_page_count_if_empty(result.page_count);
         }
-        let result_on_current_navigation_path = self.result_is_on_current_navigation_path(&result);
-        if let Some(error) = result.error {
-            outcome.requeue_visible |= self.current != self.requested_current;
-            outcome.display_error = true;
+        let request = self.make_interactive_view_request(self.requested_current, true);
+        let on_path = self.display_request_is_on_path(result.view_idx);
+        let current = on_path
+            && result.view_idx == self.requested_current
+            && result.nav_id == self.display_request_nav_id
+            && result.request_quality == request.quality
+            && result.request_display_w == request.display_w
+            && result.request_display_h == request.display_h
+            && result.request_full_equivalent_w == request.full_equivalent_w
+            && result.request_max_tex_side == request.max_tex_side;
+        if !current {
+            outcome.requeue_visible = true;
+            return;
+        }
+        if let Some(error) = result.error.take() {
+            outcome.display_error = self.current == self.requested_current;
             let animation_request_ids = self.requests.keys().copied().collect::<Vec<_>>();
             for request_id in animation_request_ids {
                 self.requests.remove(&request_id);
             }
             self.clear_animation_stream_state();
-            if self.current != result.view_idx {
-                self.errors.clear();
-            } else {
-                for result_page in [result.page_left, result.page_right].into_iter().flatten() {
-                    self.errors.insert(result_page, error.clone());
-                    self.bump_page_revision(result_page);
-                }
+            for result_page in failed_pages.into_iter().flatten() {
+                self.errors.insert(result_page, error.clone());
+                self.bump_page_revision(result_page);
             }
-
-            return true;
-        }
-        if result.kind == ViewerResultKind::Display
-            && self.navigation_mode == NavigationMode::FollowLatest
-            && self.requested_current != self.current
-            && self.current != result.view_idx
-            && !result_on_current_navigation_path
-        {
-            outcome.requeue_visible = true;
-
-            return true;
-        }
-        if result.kind == ViewerResultKind::Display
-            && self.navigation_mode == NavigationMode::FollowLatest
-            && self.requested_current != self.current
-            && result_on_current_navigation_path
-        {
-            self.requested_current = result.view_idx;
         }
         match result.kind {
             ViewerResultKind::Display => self.accept_display_pages(&mut result),
             ViewerResultKind::AnimationFramesChunk => unreachable!("chunks handled above"),
-        }
-        if result.kind == ViewerResultKind::Display && self.current != result.view_idx {
-            self.displayed_current = Some(result.view_idx);
         }
         if result.kind == ViewerResultKind::Display {
             self.visible_commit_pending = true;
@@ -133,7 +100,6 @@ impl ViewerDocument {
         }
 
         self.prune();
-        true
     }
 
     fn accept_animation_result(
@@ -404,21 +370,10 @@ impl ViewerDocument {
     /// Record reading progress only after a frame from the current visible set
     /// has been selected for display. Background neighbor decodes must not mark
     /// a book as read or move its resume point.
-    pub fn record_visible_display(
-        &mut self,
-        gpu_cache_hits: &[u32],
-        target_display_ready: bool,
-    ) -> bool {
-        if !self.visible_commit_pending {
-            return false;
-        }
-        if self.visible_current() == self.current && !target_display_ready {
-            return false;
-        }
+    pub(in crate::gpui_port) fn record_visible_display(&mut self) {
         self.visible_commit_pending = false;
-        let visible_page = self.visible_current();
+        let visible_page = self.requested_current;
         self.displayed_current = Some(visible_page);
-        self.requested_current = visible_page;
         if visible_page == self.current {
             self.navigation_mode = NavigationMode::Sequential;
         }
@@ -442,14 +397,8 @@ impl ViewerDocument {
         {
             self.prefetch_dir = 1;
         }
-        let requeued_current =
-            visible_page != self.current && self.pending_interactive_group.is_none();
-        if requeued_current {
-            self.requested_current = self.current;
-            self.prefetch_anchor_view = self.current;
-        } else if self.active_animation_stream_view.is_none() && !animation_stream_request_in_flight
-        {
-            self.prefetch_anchor_view = self.interactive_request_anchor_page().navigation_page();
+        if self.active_animation_stream_view.is_none() && !animation_stream_request_in_flight {
+            self.prefetch_anchor_view = visible_page;
         }
         if self.spad_schedules.is_empty() {
             self.refresh_background_streaming();
@@ -457,10 +406,6 @@ impl ViewerDocument {
             self.refresh_spad_budget_plan();
         }
         self.dispatch_spad_requests();
-        if requeued_current {
-            self.enqueue_visible_and_neighbors_with_gpu_cache_hits(gpu_cache_hits);
-        }
-        requeued_current
     }
 
     pub fn has_pending_interactive_display(&self) -> bool {

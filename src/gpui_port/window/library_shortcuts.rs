@@ -300,6 +300,27 @@ impl LibraryWindow {
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
+        // Dynamic tool keys use the raw bubble path only. Fixed Library
+        // Actions and the confirmation capture retain their own handling.
+        if !event.keystroke.modifiers.modified()
+            && self.focus.contains_focused(window, cx)
+            && let Some(index) = enabled_external_tool_indices(&self.app_settings)
+                .into_iter()
+                .find(|&index| {
+                    key.eq_ignore_ascii_case(
+                        &self.app_settings.external_tools[index]
+                            .shortcut
+                            .as_char()
+                            .to_string(),
+                    )
+                })
+        {
+            cx.stop_propagation();
+            if !event.is_held && self.external_tool_running.is_none() {
+                self.run_external_tool_for_selection(index, cx);
+            }
+            return;
+        }
         if ctrl && !shift && !alt && key == "c" {
             if crate::gpui_port::components::copy_text_selection(window, cx) {
                 return;

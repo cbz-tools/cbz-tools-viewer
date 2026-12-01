@@ -14,6 +14,8 @@ pub(super) struct LibraryToolbarInput {
     pub(super) path_editing: bool,
     pub(super) search_focused: bool,
     pub(super) path_focused: bool,
+    pub(super) external_buttons: Vec<(usize, String, String, u8)>,
+    pub(super) external_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -29,6 +31,7 @@ pub(super) enum LibraryToolbarEvent {
     NavigateParent,
     Reload,
     SetViewerOpenMode(ViewerOpenMode),
+    RunExternalTool(usize),
     ReverseSort,
     ClearKeyword,
     NavigateDirectory(PathBuf),
@@ -373,85 +376,97 @@ impl LibraryToolbar {
 
     fn viewer_mode_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let language = self.input.language;
-        let windowed_selected = self.input.viewer_open_mode == ViewerOpenMode::Windowed;
-        let fullscreen_selected = self.input.viewer_open_mode == ViewerOpenMode::Fullscreen;
-        let button = |id: &'static str,
-                      label: &'static str,
-                      selected: bool,
-                      mode: ViewerOpenMode,
-                      tooltip: TextKey,
-                      accessibility: TextKey,
-                      cx: &mut Context<Self>| {
-            crate::gpui_port::components::selected_button(
-                crate::gpui_port::components::toolbar_text_button(
-                    Button::new(id)
-                        .label(label)
-                        .tooltip(tr(language, tooltip))
-                        .accessibility_label(tr(language, accessibility))
+        let windowed = self.input.viewer_open_mode == ViewerOpenMode::Windowed;
+        let next_mode = if windowed {
+            ViewerOpenMode::Fullscreen
+        } else {
+            ViewerOpenMode::Windowed
+        };
+        let hint = tr(
+            language,
+            if windowed {
+                TextKey::FullscreenModeTooltip
+            } else {
+                TextKey::WindowedModeTooltip
+            },
+        );
+        let icon = if windowed {
+            AssetIconName::Minimize
+        } else {
+            AssetIconName::Maximize
+        };
+        toolbar_quiet_hover(
+            library_toolbar_icon_button(
+                Button::new("viewer-open-mode")
+                    .icon(Icon::new(icon).size(px(crate::gpui_port::components::TOOLBAR_ICON_SIZE)))
+                    .tooltip(hint)
+                    .accessibility_label(hint)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit(LibraryToolbarEvent::SetViewerOpenMode(next_mode), cx)
+                    })),
+            ),
+            "library-viewer-open-mode".to_owned(),
+            true,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    fn external_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.input
+            .external_buttons
+            .iter()
+            .map(|(index, name, label, state)| {
+                let disabled = !self.input.external_enabled || *state == 1;
+                let mut button = Button::new(("library-tool", *index))
+                    .label(label.clone())
+                    .tooltip(name.clone())
+                    .accessibility_label(name.clone())
+                    .xsmall()
+                    .w(px(crate::gpui_port::components::TOOLBAR_BUTTON_SIZE))
+                    .h(px(crate::gpui_port::components::TOOLBAR_BUTTON_SIZE))
+                    .flex_shrink_0()
+                    .text_color(crate::gpui_port::theme::color(
+                        cx,
+                        crate::gpui_port::theme::UiColor::Foreground,
+                    ))
+                    .disabled(disabled)
+                    .focus_ring(true)
+                    .selected(false);
+                button = match state {
+                    1 => crate::gpui_port::components::selected_button(button, true, false, cx),
+                    2 => button
+                        .bg(crate::gpui_port::theme::color(
+                            cx,
+                            crate::gpui_port::theme::UiColor::Success,
+                        ))
                         .text_color(crate::gpui_port::theme::color(
                             cx,
-                            crate::gpui_port::theme::UiColor::Foreground,
+                            crate::gpui_port::theme::UiColor::SuccessForeground,
+                        )),
+                    3 => button
+                        .bg(crate::gpui_port::theme::color(
+                            cx,
+                            crate::gpui_port::theme::UiColor::Destructive,
                         ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.emit(LibraryToolbarEvent::SetViewerOpenMode(mode), cx);
-                        })),
-                    if label == "Window" { 64. } else { 52. },
-                ),
-                selected,
-                false,
-                cx,
-            )
-        };
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(crate::gpui_port::components::TOOLBAR_ITEM_GAP))
-            .p(px(2.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(crate::gpui_port::theme::color(
-                cx,
-                crate::gpui_port::theme::UiColor::Border,
-            ))
-            .child(toolbar_quiet_hover(
-                button(
-                    "viewer-mode-windowed",
-                    "Window",
-                    windowed_selected,
-                    ViewerOpenMode::Windowed,
-                    TextKey::WindowedModeTooltip,
-                    TextKey::Windowed,
+                        .text_color(crate::gpui_port::theme::color(
+                            cx,
+                            crate::gpui_port::theme::UiColor::DestructiveForeground,
+                        )),
+                    _ => button,
+                };
+                let index = *index;
+                toolbar_quiet_hover(
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit(LibraryToolbarEvent::RunExternalTool(index), cx)
+                    })),
+                    format!("library-tool-{index}"),
+                    *state == 0 && !disabled,
                     cx,
-                ),
-                "library-mode-windowed".to_owned(),
-                !windowed_selected,
-                cx,
-            ))
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(16.))
-                    .bg(crate::gpui_port::theme::color(
-                        cx,
-                        crate::gpui_port::theme::UiColor::Border,
-                    )),
-            )
-            .child(toolbar_quiet_hover(
-                button(
-                    "viewer-mode-fullscreen",
-                    "Full",
-                    fullscreen_selected,
-                    ViewerOpenMode::Fullscreen,
-                    TextKey::FullscreenModeTooltip,
-                    TextKey::Fullscreen,
-                    cx,
-                ),
-                "library-mode-fullscreen".to_owned(),
-                !fullscreen_selected,
-                cx,
-            ))
-            .into_any_element()
+                )
+                .into_any_element()
+            })
+            .collect()
     }
 
     fn search_area(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -684,6 +699,13 @@ impl Render for LibraryToolbar {
         let navigation_group = self.navigation_group(cx);
         let path_area = self.path_area(cx);
         let viewer_mode_group = self.viewer_mode_group(cx);
+        let external_buttons = self.external_buttons(cx);
+        let external_count = external_buttons.len();
+        let external_group = div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(crate::gpui_port::components::TOOLBAR_ITEM_GAP))
+            .children(external_buttons);
         let sort_menu = self.sort_menu(cx);
         let sort_order_icon = match self.input.sort_order {
             crate::domain::sort::SortOrder::Asc => AssetIconName::SortAscending,
@@ -726,6 +748,14 @@ impl Render for LibraryToolbar {
         let search_area = self.search_area(cx);
         let settings_menu = self.settings_menu(cx);
         let toolbar_trailing_min_width = LIBRARY_TOOLBAR_MODE_GROUP_WIDTH
+            + external_count as f32 * crate::gpui_port::components::TOOLBAR_BUTTON_SIZE
+            + external_count.saturating_sub(1) as f32
+                * crate::gpui_port::components::TOOLBAR_ITEM_GAP
+            + if external_count == 0 {
+                0.
+            } else {
+                crate::gpui_port::components::TOOLBAR_GROUP_GAP
+            }
             + LIBRARY_TOOLBAR_SORT_GROUP_WIDTH
             + LIBRARY_TOOLBAR_SEARCH_MIN_WIDTH
             + crate::gpui_port::components::TOOLBAR_BUTTON_SIZE
@@ -737,6 +767,7 @@ impl Render for LibraryToolbar {
             .flex_shrink(1.)
             .items_center()
             .gap(px(crate::gpui_port::components::TOOLBAR_GROUP_GAP))
+            .when(external_count > 0, |this| this.child(external_group))
             .child(viewer_mode_group)
             .child(sort_group)
             .child(search_area)
@@ -775,6 +806,29 @@ impl LibraryWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window),
+            (
+                self.external_tool_running
+                    .as_ref()
+                    .filter(|running| running.tool_config_epoch == self.external_tool_config_epoch)
+                    .map(|running| running.tool_index),
+                self.external_tool_feedback
+                    .as_ref()
+                    .filter(|feedback| {
+                        self.archive_paths_at_visible_indices(&self.model.effective_selection())
+                            .iter()
+                            .any(|path| {
+                                crate::util::path_eq::paths_equivalent_for_selection(
+                                    path,
+                                    &feedback.path,
+                                )
+                            })
+                    })
+                    .map(|feedback| (feedback.tool_index, feedback.succeeded)),
+                self.external_tool_running.is_none()
+                    && !self
+                        .archive_paths_at_visible_indices(&self.model.effective_selection())
+                        .is_empty(),
+            ),
         )
     }
 }
@@ -785,7 +839,9 @@ pub(super) fn library_toolbar_input_for_state(
     path_editing: bool,
     search_focused: bool,
     path_focused: bool,
+    external_status: (Option<usize>, Option<(usize, bool)>, bool),
 ) -> LibraryToolbarInput {
+    let (running_tool, feedback, external_enabled) = external_status;
     let language = app_settings.ui_language;
     let active_scope_label = match &model.scope {
         LibraryScope::Any => None,
@@ -810,5 +866,29 @@ pub(super) fn library_toolbar_input_for_state(
         path_editing,
         search_focused,
         path_focused,
+        external_buttons: enabled_external_tool_indices(app_settings)
+            .into_iter()
+            .map(|index| {
+                let tool = &app_settings.external_tools[index];
+                let state = if running_tool == Some(index) {
+                    1
+                } else if let Some((feedback_index, succeeded)) = feedback {
+                    if feedback_index == index {
+                        if succeeded { 2 } else { 3 }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                (
+                    index,
+                    tool.name.clone(),
+                    tool.shortcut.as_char().to_string(),
+                    state,
+                )
+            })
+            .collect(),
+        external_enabled,
     }
 }

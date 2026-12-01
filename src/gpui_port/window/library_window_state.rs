@@ -598,6 +598,8 @@ pub struct LibraryWindow {
     pub(super) page_map_failure_cache: HashMap<BookId, (SourceRevision, bool)>,
     pub(super) page_map_failure_revision: u64,
     pub(super) external_tool_running: Option<ExternalToolRunning>,
+    pub(super) external_tool_feedback: Option<ExternalToolFeedback>,
+    pub(super) external_tool_config_epoch: u64,
     pub(super) external_request_id: u64,
     pub(super) filename_token_selection: HashMap<PathBuf, usize>,
     pub(super) settings_revision: Option<(SystemTime, u64)>,

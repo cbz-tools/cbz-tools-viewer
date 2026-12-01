@@ -35,7 +35,7 @@ pub(super) const LIBRARY_TOOLBAR_SEARCH_WIDTH: f32 = 200.0;
 pub(super) const LIBRARY_TOOLBAR_SEARCH_MIN_WIDTH: f32 = 128.0;
 pub(super) const LIBRARY_TOOLBAR_SORT_CRITERION_WIDTH: f32 = 104.0;
 pub(super) const LIBRARY_TOOLBAR_MODE_GROUP_WIDTH: f32 =
-    64.0 + 52.0 + 1.0 + 2.0 * crate::gpui_port::components::TOOLBAR_ITEM_GAP + 4.0 + 2.0;
+    crate::gpui_port::components::TOOLBAR_BUTTON_SIZE;
 pub(super) const LIBRARY_TOOLBAR_SORT_GROUP_WIDTH: f32 = LIBRARY_TOOLBAR_SORT_CRITERION_WIDTH
     + crate::gpui_port::components::TOOLBAR_ITEM_GAP
     + crate::gpui_port::components::TOOLBAR_BUTTON_SIZE;

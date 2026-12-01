@@ -200,6 +200,7 @@ impl LibraryWindow {
             false,
             false,
             false,
+            (None, None, false),
         );
         let toolbar = cx.new(|_| {
             library_toolbar::LibraryToolbar::new(
@@ -370,6 +371,8 @@ impl LibraryWindow {
             page_map_failure_cache: HashMap::new(),
             page_map_failure_revision: 0,
             external_tool_running: None,
+            external_tool_feedback: None,
+            external_tool_config_epoch: 0,
             external_request_id: 1,
             filename_token_selection: HashMap::new(),
             settings_revision,
@@ -643,6 +646,9 @@ impl LibraryWindow {
                 library_toolbar::LibraryToolbarEvent::Reload => this.reload_library_and_tree(cx),
                 library_toolbar::LibraryToolbarEvent::SetViewerOpenMode(mode) => {
                     this.set_viewer_open_mode(*mode, cx)
+                }
+                library_toolbar::LibraryToolbarEvent::RunExternalTool(index) => {
+                    this.run_external_tool_for_selection(*index, cx);
                 }
                 library_toolbar::LibraryToolbarEvent::ReverseSort => this.reverse_sort(cx),
                 library_toolbar::LibraryToolbarEvent::ClearKeyword => {

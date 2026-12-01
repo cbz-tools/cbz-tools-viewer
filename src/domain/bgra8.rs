@@ -39,6 +39,10 @@ impl Bgra8Pixels {
     pub fn into_vec(self) -> Vec<u8> {
         Arc::try_unwrap(self.0).unwrap_or_else(|shared| shared.as_ref().clone())
     }
+
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
 }
 
 impl AsRef<[u8]> for Bgra8Pixels {

@@ -615,6 +615,10 @@ impl LibraryWindow {
             != settings.thumb_display_w
             || self.app_settings.library_hud_mode != settings.library_hud_mode
             || self.app_settings.library_hud_font_level != settings.library_hud_font_level;
+        if self.app_settings.external_tools != settings.external_tools {
+            self.external_tool_feedback = None;
+            self.external_tool_config_epoch = self.external_tool_config_epoch.wrapping_add(1);
+        }
         self.app_settings = settings;
         if preview_geometry_changed {
             let pointer_position = self
@@ -1420,7 +1424,7 @@ impl LibraryWindow {
                 if weak
                     .update(cx, |this, cx| {
                         while let Some(result) = this.external_worker.try_recv() {
-                            this.handle_external_tool_result(result);
+                            this.handle_external_tool_result(result, cx);
                         }
                         cx.notify();
                     })
@@ -1433,7 +1437,11 @@ impl LibraryWindow {
         .detach();
     }
 
-    pub(super) fn handle_external_tool_result(&mut self, result: ExternalToolRunResult) {
+    pub(super) fn handle_external_tool_result(
+        &mut self,
+        result: ExternalToolRunResult,
+        cx: &mut Context<Self>,
+    ) {
         let Some(running) = self.external_tool_running.as_ref() else {
             tracing::warn!(
                 request_id = result.request_id,
@@ -1461,21 +1469,58 @@ impl LibraryWindow {
             );
             return;
         }
+        let tool_config_changed = running.tool_config_epoch != self.external_tool_config_epoch;
         self.external_tool_running = None;
+        if tool_config_changed {
+            self.status.clear();
+            return;
+        }
         let result_is_current_selection = self
-            .model
-            .primary
-            .as_ref()
-            .and_then(|primary| self.model.entry_for_selection(primary))
-            .filter(|entry| matches!(entry, LibraryEntry::Archive(_)))
-            .is_some_and(|entry| {
-                crate::util::path_eq::paths_equivalent_for_selection(
-                    entry.path(),
-                    &result.target_path,
-                )
+            .archive_paths_at_visible_indices(&self.model.effective_selection())
+            .iter()
+            .any(|path| {
+                crate::util::path_eq::paths_equivalent_for_selection(path, &result.target_path)
             });
         if !result_is_current_selection {
             return;
+        }
+        if !enabled_external_tool_indices(&self.app_settings).contains(&result.tool_index)
+            || self.app_settings.external_tools[result.tool_index].name != result.tool_name
+        {
+            return;
+        }
+        let until = result
+            .success
+            .then(|| Instant::now() + Duration::from_secs(3));
+        self.external_tool_feedback = Some(ExternalToolFeedback {
+            tool_index: result.tool_index,
+            path: result.target_path.clone(),
+            succeeded: result.success,
+            success_until: until,
+        });
+        if let Some(until) = until {
+            let tool_index = result.tool_index;
+            let path = result.target_path.clone();
+            cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(until.saturating_duration_since(Instant::now()))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this
+                        .external_tool_feedback
+                        .as_ref()
+                        .is_some_and(|feedback| {
+                            feedback.tool_index == tool_index
+                                && feedback.path == path
+                                && feedback.success_until == Some(until)
+                        })
+                    {
+                        this.external_tool_feedback = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         self.status = if result.success && !result.background {
             format!(

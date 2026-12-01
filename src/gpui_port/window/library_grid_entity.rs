@@ -261,6 +261,7 @@ impl LibraryGrid {
             .group(card_hover_group.clone())
             .w(px(thumb_w))
             .h(px(thumb_h))
+            .flex_shrink_0()
             .text_color(crate::gpui_port::theme::color(
                 cx,
                 crate::gpui_port::theme::UiColor::Foreground,
