@@ -11,18 +11,7 @@ impl LibraryWindow {
             cx.stop_propagation();
             return;
         }
-        if self.pending_confirmation.is_some() {
-            // GPUI dispatches bindings before the raw key capture.
-            cx.propagate();
-            return;
-        }
-        if shortcut.kind == LibraryShortcutKind::OpenSelected
-            && self.confirmation_keys.contains("enter")
-        {
-            cx.stop_propagation();
-            return;
-        }
-        if self.has_modal_input_blocker() {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
             cx.propagate();
             return;
         }
@@ -197,80 +186,7 @@ impl LibraryWindow {
             cx.stop_propagation();
             return;
         }
-        if self.pending_confirmation.is_some() {
-            cx.stop_propagation();
-            if !self.confirmation_keys.press(event) {
-                return;
-            }
-            match event.keystroke.key.to_ascii_lowercase().as_str() {
-                "escape" => self.cancel_pending_confirmation(window, cx),
-                "tab" => {
-                    let handles = [
-                        &self.confirmation_close_focus,
-                        &self.confirmation_action_focus,
-                        &self.confirmation_cancel_focus,
-                    ];
-                    crate::gpui_port::components::cycle_dialog_focus_handles(
-                        &handles,
-                        event.keystroke.modifiers.shift,
-                        0,
-                        window,
-                        cx,
-                    );
-                }
-                "arrowleft" | "left" => {
-                    self.move_confirmation_choice(false);
-                    window.focus(
-                        if self.confirmation_choice == LibraryConfirmationChoice::Confirm {
-                            &self.confirmation_action_focus
-                        } else {
-                            &self.confirmation_cancel_focus
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                }
-                "arrowright" | "right" => {
-                    self.move_confirmation_choice(true);
-                    window.focus(
-                        if self.confirmation_choice == LibraryConfirmationChoice::Confirm {
-                            &self.confirmation_action_focus
-                        } else {
-                            &self.confirmation_cancel_focus
-                        },
-                        cx,
-                    );
-                    cx.notify();
-                }
-                "enter" | "space" => {
-                    use LibraryConfirmationChoice::{Cancel, Confirm};
-                    let choice = crate::gpui_port::components::focused_dialog_choice(
-                        window,
-                        &[
-                            (&self.confirmation_action_focus, Confirm),
-                            (&self.confirmation_cancel_focus, Cancel),
-                            (&self.confirmation_close_focus, Cancel),
-                        ],
-                        self.confirmation_choice,
-                    );
-                    match choice {
-                        Confirm => self.confirm_pending_action(window, cx),
-                        Cancel
-                            if matches!(
-                                self.pending_confirmation.as_ref(),
-                                Some(LibraryConfirmation::AddedHistorySaveFailed)
-                            ) && self.confirmation_cancel_focus.is_focused(window) =>
-                        {
-                            self.discard_added_history_and_close(window, cx)
-                        }
-                        Cancel => self.cancel_pending_confirmation(window, cx),
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-        if self.has_modal_input_blocker() {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
             return;
         }
         let path_input_focused = self

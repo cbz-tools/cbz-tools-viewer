@@ -1,514 +1,349 @@
 use super::*;
-use std::ops::Deref;
+use crate::gpui_port::components::{dialog_action_row, sized_dialog_button};
+use gpui_kit::component::dialog::{Dialog, DialogEntrance};
 
-#[derive(Clone, PartialEq)]
-pub(super) struct ViewerDialogsInput {
-    pub(super) delete_name: String,
-    pub(super) delete_viewport_height: f32,
-    pub(super) delete_content_max_height: f32,
-    pub(super) language: UiLanguage,
-    pub(super) delete_book_dialog_open: bool,
-    pub(super) delete_book_choice: ViewerDeleteChoice,
-    pub(super) page_range_dialog_open: bool,
-    pub(super) page_range_delete_choice: PageRangeDeleteChoice,
-    pub(super) delete_start: Option<u32>,
-    pub(super) delete_end: Option<u32>,
-    pub(super) page_range_rebuild_in_flight: bool,
-    pub(super) page_range_confirm_enabled: bool,
-    pub(super) page_range_delete_error: Option<String>,
+pub(super) struct ViewerDeleteDialog {
+    pub(super) id: u64,
+    pub(super) path: PathBuf,
+    pub(super) generation: u64,
+    pub(super) revision: crate::domain::page_map::SourceRevision,
+    pub(super) request: Option<u64>,
+    pub(super) kind: ViewerDeleteKind,
 }
 
-pub(super) struct ViewerDialogFocusHandles {
-    pub(super) delete_and_close: FocusHandle,
-    pub(super) delete_and_next: FocusHandle,
-    pub(super) delete_cancel: FocusHandle,
-    pub(super) delete_title_close: FocusHandle,
-    pub(super) range_confirm: FocusHandle,
-    pub(super) range_cancel: FocusHandle,
-    pub(super) range_title_close: FocusHandle,
+pub(super) enum ViewerDeleteKind {
+    Book,
+    Range {
+        low: u32,
+        high: u32,
+        entries: Option<Vec<String>>,
+        all_pages_selected: bool,
+        error: Option<String>,
+    },
 }
 
-pub(super) struct ViewerDialogs {
-    viewer: WeakEntity<ViewerWindow>,
-    input: ViewerDialogsInput,
-    modal_focus_scope: FocusHandle,
-    delete_and_close_focus: FocusHandle,
-    delete_and_next_focus: FocusHandle,
-    delete_cancel_focus: FocusHandle,
-    delete_title_close_focus: FocusHandle,
-    range_confirm_focus: FocusHandle,
-    range_cancel_focus: FocusHandle,
-    range_title_close_focus: FocusHandle,
-    key_capture: crate::gpui_port::components::DialogKeyCapture,
-}
-
-impl Deref for ViewerDialogs {
-    type Target = ViewerDialogsInput;
-
-    fn deref(&self) -> &Self::Target {
-        &self.input
-    }
-}
-
-impl ViewerDialogs {
-    pub(super) fn new(
-        viewer: WeakEntity<ViewerWindow>,
-        input: ViewerDialogsInput,
+impl ViewerWindow {
+    pub(super) fn open_delete_dialog(
+        &mut self,
+        dialog: ViewerDeleteDialog,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        Self {
-            viewer,
-            input,
-            modal_focus_scope: cx.focus_handle(),
-            delete_and_close_focus: cx.focus_handle(),
-            delete_and_next_focus: cx.focus_handle(),
-            delete_cancel_focus: cx.focus_handle(),
-            delete_title_close_focus: cx.focus_handle(),
-            range_confirm_focus: cx.focus_handle(),
-            range_cancel_focus: cx.focus_handle(),
-            range_title_close_focus: cx.focus_handle(),
-            key_capture: Default::default(),
+    ) {
+        if self.close_after_reading_session.is_some()
+            || self.delete_dialog.is_some()
+            || window.has_active_dialog(cx)
+        {
+            return;
         }
+        let id = dialog.id;
+        let initial = cx.focus_handle();
+        let delete_and_close = cx.focus_handle();
+        let cancel_focus = cx.focus_handle();
+        let initial_action = match &dialog.kind {
+            // Missing archive identity is specific to Private. Keep its existing dismissal focus.
+            ViewerDeleteKind::Range {
+                entries: None,
+                all_pages_selected: false,
+                ..
+            } => cancel_focus.clone(),
+            _ => initial.clone(),
+        };
+        self.delete_dialog = Some(dialog);
+        self.title_selection_dragging = false;
+        self.progress_dragging = false;
+        self.progress_row
+            .update(cx, |row, cx| row.reset_interaction(cx));
+        self.wheel_accum = 0.;
+        self.begin_explicit_book_change();
+
+        let viewer = cx.weak_entity();
+        let primary = initial.clone();
+        let cancel = cancel_focus.clone();
+        window.open_dialog(cx, move |shell, _, cx| {
+            let Some(entity) = viewer.upgrade() else {
+                return shell;
+            };
+            let this = entity.read(cx);
+            let Some(dialog) = this.delete_dialog.as_ref().filter(|dialog| dialog.id == id) else {
+                return shell;
+            };
+            render_delete_dialog(
+                shell,
+                dialog,
+                this.app_settings.ui_language,
+                &viewer,
+                [&delete_and_close, &primary, &cancel],
+                cx,
+            )
+        });
+        window.focus(&initial_action, cx);
+        cx.notify();
     }
 
-    pub(super) fn update_input(&mut self, input: ViewerDialogsInput, cx: &mut Context<Self>) {
-        if self.input != input {
-            self.input = input;
+    pub(super) fn dismiss_delete_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.delete_dialog.take().is_some() {
+            let _ = cx.update_window(self.window_handle, |_, window, cx| window.close_dialog(cx));
             cx.notify();
         }
     }
 
-    pub(super) fn invalidate_theme(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+    pub(super) fn delete_dialog_pending(&self, id: u64) -> bool {
+        self.delete_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.request == Some(id))
     }
+}
 
-    pub(super) fn focus_handles(&self) -> ViewerDialogFocusHandles {
-        ViewerDialogFocusHandles {
-            delete_and_close: self.delete_and_close_focus.clone(),
-            delete_and_next: self.delete_and_next_focus.clone(),
-            delete_cancel: self.delete_cancel_focus.clone(),
-            delete_title_close: self.delete_title_close_focus.clone(),
-            range_confirm: self.range_confirm_focus.clone(),
-            range_cancel: self.range_cancel_focus.clone(),
-            range_title_close: self.range_title_close_focus.clone(),
+fn render_delete_dialog(
+    shell: Dialog,
+    dialog: &ViewerDeleteDialog,
+    language: UiLanguage,
+    viewer: &WeakEntity<ViewerWindow>,
+    [delete_and_close, primary_focus, cancel_focus]: [&FocusHandle; 3],
+    cx: &App,
+) -> Dialog {
+    use crate::gpui_port::theme::{UiColor, color};
+
+    let id = dialog.id;
+    let pending = dialog.request.is_some();
+    let all_pages_selected = matches!(
+        &dialog.kind,
+        ViewerDeleteKind::Range {
+            all_pages_selected: true,
+            ..
         }
-    }
-
-    pub(super) fn sync_focus(
-        &mut self,
-        window: &mut Window,
-        viewer_focus: &FocusHandle,
-        input: &ViewerDialogsInput,
-        cx: &mut Context<Self>,
-    ) {
-        let delete_dialog_has_focus = self.delete_and_close_focus.is_focused(window)
-            || self.delete_and_next_focus.is_focused(window)
-            || self.delete_cancel_focus.is_focused(window)
-            || self.delete_title_close_focus.is_focused(window);
-        let range_dialog_has_focus = self.range_confirm_focus.is_focused(window)
-            || self.range_cancel_focus.is_focused(window)
-            || self.range_title_close_focus.is_focused(window);
-        if input.delete_book_dialog_open
-            && !input.page_range_dialog_open
-            && !delete_dialog_has_focus
-        {
-            let initial_focus = match input.delete_book_choice {
-                ViewerDeleteChoice::DeleteAndClose => &self.delete_and_close_focus,
-                ViewerDeleteChoice::DeleteAndNext => &self.delete_and_next_focus,
-                ViewerDeleteChoice::Cancel => &self.delete_cancel_focus,
-            };
-            window.focus(initial_focus, cx);
-        } else if input.page_range_dialog_open && !range_dialog_has_focus {
-            let initial_focus =
-                if input.page_range_delete_error.is_some() && !input.page_range_confirm_enabled {
-                    &self.range_cancel_focus
-                } else {
-                    &self.range_confirm_focus
-                };
-            window.focus(initial_focus, cx);
-        } else if !input.delete_book_dialog_open
-            && !input.page_range_dialog_open
-            && (delete_dialog_has_focus || range_dialog_has_focus)
-        {
-            window.focus(viewer_focus, cx);
-        }
-    }
-
-    pub(super) fn contains_key(&self, key: &str) -> bool {
-        self.key_capture.contains(key)
-    }
-
-    pub(super) fn press_key(&mut self, event: &KeyDownEvent) -> bool {
-        self.key_capture.press(event)
-    }
-
-    pub(super) fn release_key(&mut self, key: &str) -> bool {
-        self.key_capture.release(key)
-    }
-
-    pub(super) fn reset_keys(&mut self) {
-        self.key_capture = Default::default();
-    }
-
-    fn render_confirmation_dialogs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let delete_dialog = self.render_delete_book_confirmation_dialog(cx);
-        let range_dialog = self.render_page_range_confirmation_dialog(cx);
-        div()
-            .absolute()
-            .inset_0()
-            .children(delete_dialog)
-            .children(range_dialog)
-    }
-
-    fn render_delete_book_confirmation_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.delete_book_dialog_open.then(|| {
-            let title = tr(self.language, TextKey::DeleteConfirmTitle);
-            let question = tr(self.language, TextKey::DeleteQuestion)
-                .replacen("{}", &self.delete_name, 1);
-            let close_label = tr(self.language, TextKey::Delete);
-            let next_label = tr(self.language, TextKey::DeleteAndNextBook);
-            let viewer = self.viewer.clone();
-            let close_button = crate::gpui_port::components::icon_button(
-                Button::new("viewer-delete-title-close")
-                    .accessibility_label(tr(self.language, TextKey::Close))
-                    .track_focus(&self.delete_title_close_focus)
-                    .child(dialog_close_icon(14., cx)),
-                22.,
-            )
-            .on_click(move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_delete_book_choice(ViewerDeleteChoice::Cancel, window, cx);
-                });
-            });
-            let viewer = self.viewer.clone();
-            let close_action = move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_delete_book_choice(
-                        ViewerDeleteChoice::DeleteAndClose,
-                        window,
-                        cx,
-                    );
-                });
-            };
-            let viewer = self.viewer.clone();
-            let next_action = move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_delete_book_choice(
-                        ViewerDeleteChoice::DeleteAndNext,
-                        window,
-                        cx,
-                    );
-                });
-            };
-            let viewer = self.viewer.clone();
-            let cancel_action = move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_delete_book_choice(ViewerDeleteChoice::Cancel, window, cx);
-                });
-            };
-            let choices = crate::gpui_port::components::dialog_actions()
-                .child(crate::gpui_port::components::dialog_action_button_with_focus(
-                    "delete-book-close",
-                    132.,
-                    close_label,
-                    self.delete_book_choice == ViewerDeleteChoice::DeleteAndClose,
-                    crate::gpui_port::components::DialogActionVariant::Danger,
-                    false,
-                    Some(&self.delete_and_close_focus),
-                    cx,
-                    close_action,
-                ))
-                .child(crate::gpui_port::components::dialog_action_button_with_focus(
-                    "delete-book-next",
-                    132.,
-                    next_label,
-                    self.delete_book_choice == ViewerDeleteChoice::DeleteAndNext,
-                    crate::gpui_port::components::DialogActionVariant::Danger,
-                    false,
-                    Some(&self.delete_and_next_focus),
-                    cx,
-                    next_action,
-                ))
-                .child(crate::gpui_port::components::dialog_action_button_with_focus(
-                    "delete-book-cancel",
-                    132.,
-                    tr(self.language, TextKey::Cancel),
-                    self.delete_book_choice == ViewerDeleteChoice::Cancel,
-                    crate::gpui_port::components::DialogActionVariant::Secondary,
-                    false,
-                    Some(&self.delete_cancel_focus),
-                    cx,
-                    cancel_action,
-                ));
-            crate::gpui_port::components::modal_input_barrier(
-                div()
-                    .id("viewer-delete-dialog-overlay")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba(0x00000066))
-                    .track_focus(&self.modal_focus_scope)
-                    .child(
-                        crate::gpui_port::components::dialog_surface(520., cx)
-                            .max_h(px(self.delete_viewport_height))
-                            .flex()
-                            .flex_col()
-                            .child(crate::gpui_port::components::dialog_header(
-                                title,
-                                close_button,
-                                cx,
-                            ))
-                            .child(
-                                crate::gpui_port::components::dialog_body(cx)
-                                    .mt(px(8.))
-                                    .flex()
-                                    .flex_col()
-                                    .min_h(px(0.))
-                                    .child(
-                                        div()
-                                            .max_h(px(self.delete_content_max_height))
-                                            .overflow_y_scrollbar()
-                                            .flex()
-                                            .flex_col()
-                                            .min_h(px(0.))
-                                            .flex_shrink(1.)
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w(px(0.))
-                                                    .flex()
-                                                    .items_start()
-                                                    .gap(px(8.))
-                                                    .child(
-                                                        div()
-                                                            .w(px(22.))
-                                                            .h(px(22.))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(crate::gpui_port::components::icon(
-                                                                AssetIconName::Trash,
-                                                                22.,
-                                                                crate::gpui_port::theme::color(
-                                                                    cx,
-                                                                    crate::gpui_port::theme::UiColor::Destructive,
-                                                                ),
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .child(question),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .mt(px(8.))
-                                                    .text_sm()
-                                                    .text_color(crate::gpui_port::theme::color(
-                                                        cx,
-                                                        crate::gpui_port::theme::UiColor::MutedForeground,
-                                                    ))
-                                                    .child(tr(self.language, TextKey::IrreversibleActionNote)),
-                                            ),
-                                    )
-                                    .child(choices),
-                            ),
-                    ),
-            )
-            .into_any_element()
+    );
+    let cancel_viewer = viewer.clone();
+    let close_viewer = viewer.clone();
+    let shell = shell
+        .centered()
+        .entrance(DialogEntrance::None)
+        .overlay(true)
+        .overlay_closable(false)
+        .close_button(!pending)
+        .on_ok(|_, _, cx| {
+            // Let GPUI deliver Enter to the focused Kit button.
+            cx.propagate();
+            false
         })
-    }
+        .on_cancel(move |_, _, cx| {
+            cancel_viewer.upgrade().is_some_and(|entity| {
+                entity
+                    .read(cx)
+                    .delete_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == id && dialog.request.is_none())
+            })
+        })
+        .on_close(move |_, _, cx| {
+            let _ = close_viewer.update(cx, |this, cx| {
+                if this
+                    .delete_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == id)
+                {
+                    this.delete_dialog = None;
+                    cx.notify();
+                }
+            });
+        });
 
-    fn render_page_range_confirmation_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.page_range_dialog_open.then(|| {
-            let start = self
-                .delete_start
-                .unwrap_or(0)
-                .min(self.delete_end.unwrap_or(0))
-                + 1;
-            let end = self
-                .delete_start
-                .unwrap_or(0)
-                .max(self.delete_end.unwrap_or(0))
-                + 1;
-            let pages_label = if start == end {
+    let cancel = viewer.clone();
+    let cancel_button = sized_dialog_button(Button::new("viewer-delete-cancel"), 132.)
+        .secondary()
+        .label(tr(language, TextKey::Cancel))
+        .track_focus(cancel_focus)
+        .disabled(pending)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = cancel.update(cx, |this, cx| {
+                if this
+                    .delete_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.id == id && dialog.request.is_none())
+                {
+                    this.delete_dialog = None;
+                    window.close_dialog(cx);
+                    cx.notify();
+                }
+            });
+        });
+
+    let actions = |row: Div| {
+        row.capture_key_down(|event, window, cx| {
+            // A held press that began while the footer was disabled cannot arm a newly enabled action.
+            if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+    };
+    let (shell, question, details, actions) = match &dialog.kind {
+        ViewerDeleteKind::Book => {
+            let name = dialog
+                .path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let question = tr(language, TextKey::DeleteQuestion).replacen("{}", &name, 1);
+            let close = viewer.clone();
+            let next = viewer.clone();
+            let row = if pending {
+                div().flex().flex_wrap().gap(px(8.))
+            } else {
+                dialog_action_row([
+                    delete_and_close.clone(),
+                    primary_focus.clone(),
+                    cancel_focus.clone(),
+                ])
+            };
+            let close_focus = delete_and_close.clone();
+            let next_focus = primary_focus.clone();
+            let actions = actions(row)
+                .justify_center()
+                .child(
+                    sized_dialog_button(Button::new("viewer-delete-and-close"), 132.)
+                        .danger()
+                        .label(tr(language, TextKey::Delete))
+                        .track_focus(delete_and_close)
+                        .disabled(pending)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&close_focus, cx);
+                            let _ = close.update(cx, |this, cx| {
+                                this.confirm_delete_book(id, false, window, cx)
+                            });
+                        }),
+                )
+                .child(
+                    sized_dialog_button(Button::new("viewer-delete-and-next"), 132.)
+                        .danger()
+                        .label(tr(language, TextKey::DeleteAndNextBook))
+                        .track_focus(primary_focus)
+                        .disabled(pending)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&next_focus, cx);
+                            let _ = next.update(cx, |this, cx| {
+                                this.confirm_delete_book(id, true, window, cx)
+                            });
+                        }),
+                );
+            (
+                shell
+                    .width(px(520.))
+                    .title(tr(language, TextKey::DeleteConfirmTitle)),
+                question,
+                div(),
+                actions,
+            )
+        }
+        ViewerDeleteKind::Range {
+            low,
+            high,
+            entries,
+            error,
+            ..
+        } => {
+            let start = low + 1;
+            let end = high + 1;
+            let pages = if start == end {
                 format!("p.{start}")
             } else {
                 format!("p.{start}-{end}")
             };
-            let question = if self.page_range_rebuild_in_flight {
-                tr(self.language, TextKey::DeleteRangeProcessing)
-            } else {
-                tr(self.language, TextKey::DeleteRangeConfirmQuestion)
-            };
-            let rebuilding = self.page_range_rebuild_in_flight;
-            let viewer = self.viewer.clone();
-            let range_close_button = crate::gpui_port::components::icon_button(
-                Button::new("viewer-page-range-title-close")
-                    .accessibility_label(tr(self.language, TextKey::Close))
-                    .track_focus(&self.range_title_close_focus)
-                    .disabled(rebuilding)
-                    .child(dialog_close_icon(14., cx)),
-                22.,
-            )
-            .on_click(
-                move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let _ = viewer.update(cx, |this, cx| {
-                        this.activate_page_range_choice(PageRangeDeleteChoice::Cancel, window, cx);
-                    });
+            let question = tr(
+                language,
+                if pending {
+                    TextKey::DeleteRangeProcessing
+                } else {
+                    TextKey::DeleteRangeConfirmQuestion
                 },
             );
-            let viewer = self.viewer.clone();
-            let confirm_action = move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_page_range_choice(PageRangeDeleteChoice::Confirm, window, cx);
-                });
+            let confirm = viewer.clone();
+            let confirm_disabled = pending || entries.is_none() || error.is_some();
+            let row = if confirm_disabled {
+                div().flex().flex_wrap().gap(px(8.))
+            } else {
+                dialog_action_row([primary_focus.clone(), cancel_focus.clone()])
             };
-            let viewer = self.viewer.clone();
-            let cancel_action = move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = viewer.update(cx, |this, cx| {
-                    this.activate_page_range_choice(PageRangeDeleteChoice::Cancel, window, cx);
-                });
-            };
-            let range_choices = crate::gpui_port::components::dialog_actions()
-                .justify_start()
+            let rebuild_focus = primary_focus.clone();
+            let actions = actions(row).child(
+                sized_dialog_button(Button::new("viewer-delete-range-confirm"), 260.)
+                    .danger()
+                    .label(tr(language, TextKey::DeleteRangeRebuild))
+                    .when(!all_pages_selected, |button| {
+                        button.track_focus(primary_focus)
+                    })
+                    .disabled(confirm_disabled)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&rebuild_focus, cx);
+                        let _ =
+                            confirm.update(cx, |this, cx| this.confirm_page_range_delete(id, cx));
+                    }),
+            );
+            let details = div()
+                .child(pages)
                 .child(
-                    crate::gpui_port::components::dialog_action_button_with_focus(
-                        "confirm-page-range-delete",
-                        260.,
-                        tr(self.language, TextKey::DeleteRangeRebuild),
-                        self.page_range_delete_choice == PageRangeDeleteChoice::Confirm,
-                        crate::gpui_port::components::DialogActionVariant::Danger,
-                        !self.page_range_confirm_enabled,
-                        Some(&self.range_confirm_focus),
-                        cx,
-                        confirm_action,
-                    ),
+                    div()
+                        .mt(px(4.))
+                        .child(tr(language, TextKey::DeleteRangeReplaceNote)),
                 )
                 .child(
-                    crate::gpui_port::components::dialog_action_button_with_focus(
-                        "cancel-page-range-delete",
-                        132.,
-                        tr(self.language, TextKey::Cancel),
-                        self.page_range_delete_choice == PageRangeDeleteChoice::Cancel,
-                        crate::gpui_port::components::DialogActionVariant::Secondary,
-                        rebuilding,
-                        Some(&self.range_cancel_focus),
-                        cx,
-                        cancel_action,
-                    ),
+                    div()
+                        .mt(px(4.))
+                        .child(tr(language, TextKey::DeleteRangeNextBookNote)),
                 );
+            (
+                shell
+                    .width(px(560.))
+                    .title(tr(language, TextKey::DeleteRangeConfirmTitle)),
+                question.to_owned(),
+                details,
+                actions,
+            )
+        }
+    };
+    let error = match &dialog.kind {
+        ViewerDeleteKind::Range { error, .. } => error.clone(),
+        ViewerDeleteKind::Book => None,
+    };
+    shell
+        .child(
             div()
-                .id("viewer-page-range-dialog-overlay")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
+                // Keep Enter inert on open when the full range cannot be deleted.
+                // Focusing the body prevents Kit from focusing the first button.
+                .when(all_pages_selected, |body| {
+                    body.track_focus(primary_focus).tab_stop(false)
+                })
                 .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000066))
-                .track_focus(&self.modal_focus_scope)
+                .items_start()
+                .gap(px(8.))
                 .child(
-                    crate::gpui_port::components::dialog_surface(560., cx)
-                        .flex()
-                        .flex_col()
-                        .child(crate::gpui_port::components::dialog_header(
-                            tr(self.language, TextKey::DeleteRangeConfirmTitle),
-                            range_close_button,
-                            cx,
-                        ))
-                        .child(
-                            crate::gpui_port::components::dialog_body(cx)
-                                .mt(px(8.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(crate::gpui_port::components::icon(
-                                            AssetIconName::Trash,
-                                            22.,
-                                            crate::gpui_port::theme::color(
-                                                cx,
-                                                crate::gpui_port::theme::UiColor::Destructive,
-                                            ),
-                                        ))
-                                        .child(div().child(question)),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(8.))
-                                        .text_sm()
-                                        .text_color(crate::gpui_port::theme::color(
-                                            cx,
-                                            crate::gpui_port::theme::UiColor::MutedForeground,
-                                        ))
-                                        .child(pages_label),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(4.))
-                                        .text_sm()
-                                        .text_color(crate::gpui_port::theme::color(
-                                            cx,
-                                            crate::gpui_port::theme::UiColor::MutedForeground,
-                                        ))
-                                        .child(tr(self.language, TextKey::DeleteRangeReplaceNote)),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(4.))
-                                        .text_sm()
-                                        .text_color(crate::gpui_port::theme::color(
-                                            cx,
-                                            crate::gpui_port::theme::UiColor::MutedForeground,
-                                        ))
-                                        .child(tr(self.language, TextKey::DeleteRangeNextBookNote)),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(4.))
-                                        .text_sm()
-                                        .text_color(crate::gpui_port::theme::color(
-                                            cx,
-                                            crate::gpui_port::theme::UiColor::MutedForeground,
-                                        ))
-                                        .child(tr(self.language, TextKey::IrreversibleActionNote)),
-                                )
-                                .children(self.page_range_delete_error.as_ref().map(|error| {
-                                    div()
-                                        .mt(px(4.))
-                                        .text_sm()
-                                        .text_color(crate::gpui_port::theme::color(
-                                            cx,
-                                            crate::gpui_port::theme::UiColor::Destructive,
-                                        ))
-                                        .child(error.clone())
-                                }))
-                                .child(range_choices),
-                        ),
+                    div()
+                        .flex_shrink_0()
+                        .child(crate::gpui_port::components::icon(
+                            AssetIconName::Trash,
+                            22.,
+                            color(cx, UiColor::Destructive),
+                        )),
                 )
-                .when(
-                    !rebuilding,
-                    crate::gpui_port::components::modal_input_barrier,
-                )
-                .into_any_element()
-        })
-    }
-}
-
-impl Render for ViewerDialogs {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_confirmation_dialogs(cx)
-    }
+                .child(div().min_w(px(0.)).child(question)),
+        )
+        .child(
+            div()
+                .mt(px(8.))
+                .text_sm()
+                .text_color(color(cx, UiColor::MutedForeground))
+                .child(details)
+                .child(tr(language, TextKey::IrreversibleActionNote))
+                .children(error.map(|error| {
+                    div()
+                        .mt(px(4.))
+                        .text_color(color(cx, UiColor::Destructive))
+                        .child(error)
+                })),
+        )
+        .footer(actions.child(cancel_button))
 }

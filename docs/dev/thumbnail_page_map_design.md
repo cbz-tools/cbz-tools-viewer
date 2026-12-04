@@ -216,7 +216,7 @@ hit は decode を起動せず同期的に抑止結果を返し、UI の in-flig
 恒久失敗ログは理由を含み、上限超過では frame / packet 数と経過時間を記録する。
 
 Preview は Library Window が active、OS pointer-hover 中、visible の間だけ動作する。GPUI Windows
-0.3.14 の `WM_MOUSELEAVE` は Window の hover 状態を更新して再描画するが、要素向け離脱イベントは
+0.3.15 の `WM_MOUSELEAVE` は Window の hover 状態を更新して再描画するが、要素向け離脱イベントは
 dispatch しないため、Library の描画時に Window の公開状態を同期し、窓外離脱・非アクティブ化・
 非表示（最小化を含む）で既存 Preview session、hover generation、pointer context をまとめて停止・
 無効化する。復帰時は現在の Window mouse position を grid に再判定し、保存済み pointer だけでは
@@ -265,6 +265,8 @@ disk cacheの互換性はWebP圧縮形式と保存条件に従い、RAM上の画
 Worker result notificationは到着待ち受けに使い、定期pollingは行わない。GPUI UI callbackは、thumbnail terminal resultを最大48件、Worker message全体を最大2,048件処理し、画像の登録・cache反映・history記録をバッチ化してから描画更新を通知する。上限到達後に残件があればforeground executorのidle continuation（最短16msの遅延）で次のbounded batchを処理し、各batch間にevent loopが入力を処理できるようにする。Worker通知を起点に必要なbatchを継続し、frame callbackや定期pollingには依存しない。
 
 各terminal display resultのacknowledgement、要求所有権、generation / source revision gateは結果ごとに維持する。Stale、Cancelled、Supersededは現在のsource・request ownershipに対してのみ終結・再投入し、cache budgetや可視要求優先度を配送処理から変更しない。
+
+同一フォルダーの再スキャンでは、直前のスキャンに存在せず今回復帰した`BookId`の古い表示要求の再試行抑止を解除する。削除を検出した`BookId`は、その時点で本別サムネイル世代を進め、削除検出前に投入された要求を旧世代にする。`DisplayStale`は現在の表示要求に対応し、task・book artifact・thumbnailの各世代が一致する場合に限り、source revisionの不一致に基づいて`Loading`を解除し再要求を抑止できる。旧世代の結果も、その結果自身の正確な要求キーでACKする。有効なディスクキャッシュは既存の経路で再利用する。
 
 結果の早期破棄は成功した `ReadyWithGeneration` だけを対象とする。判定の基準は最新のreconcile済み可視・先読み需要であり、reconcile予約中、現在のgrid geometryと需要keyが一致しない、またはkeyが未確定の場合は通常処理する。可視artifact、先読みartifact、requestに対する現在のdisplay demand、generated result、既存failure、force reload、実行中のvideo requestは保護し、generation / source revision gateを含む通常処理へ渡す。
 

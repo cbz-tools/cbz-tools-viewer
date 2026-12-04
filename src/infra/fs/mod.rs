@@ -35,6 +35,51 @@ pub(crate) fn delete_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
+pub(crate) fn valid_rename_stem(path: &Path, stem: &str) -> bool {
+    if stem.is_empty()
+        || (path.extension().is_none() && matches!(stem, "." | ".."))
+        || stem.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+        })
+    {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        let extension_len = path
+            .extension()
+            .map_or(0, |ext| 1 + ext.to_string_lossy().encode_utf16().count());
+        if stem.encode_utf16().count() + extension_len > 255 {
+            return false;
+        }
+        let device = stem
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || device
+                .strip_prefix("COM")
+                .or_else(|| device.strip_prefix("LPT"))
+                .is_some_and(|port| {
+                    matches!(
+                        port,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn rename_path_with_stem(
     path: &Path,
     new_stem: &str,
@@ -55,7 +100,61 @@ pub(crate) fn rename_path_with_stem(
     if new_path == path {
         return Ok(None);
     }
-    if let Err(error) = std::fs::rename(path, &new_path) {
+    #[cfg(windows)]
+    let result = {
+        use windows::{
+            Win32::{
+                Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME},
+                Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+            },
+            core::PCWSTR,
+        };
+
+        let mut source = utf16z(path.as_os_str());
+        let mut destination = utf16z(new_path.as_os_str());
+        if source.len().max(destination.len()) > 260 {
+            // Canonicalizing the parent supplies a verbatim Windows path while
+            // preserving the source and destination names, including case.
+            let directory = std::fs::canonicalize(parent)?;
+            source = utf16z(
+                directory
+                    .join(path.file_name().unwrap_or_default())
+                    .as_os_str(),
+            );
+            destination = utf16z(
+                directory
+                    .join(new_path.file_name().unwrap_or_default())
+                    .as_os_str(),
+            );
+        }
+        // The path buffers remain valid and NUL-terminated for the call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(source.as_ptr()),
+                PCWSTR(destination.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        }
+        .map_err(|error| {
+            if [ERROR_INVALID_NAME, ERROR_FILENAME_EXCED_RANGE]
+                .iter()
+                .any(|code| error.code() == code.to_hresult())
+            {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+            } else {
+                std::io::Error::from(error)
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let result = match std::fs::symlink_metadata(&new_path) {
+        Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(path, &new_path)
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
         tracing::error!("rename failed: {error}");
         return Err(error);
     }

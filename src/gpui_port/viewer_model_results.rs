@@ -424,6 +424,12 @@ impl ViewerDocument {
         self.reading_session.complete_notification();
     }
 
+    pub(in crate::gpui_port) fn resume_reading_session_after_navigation(&mut self) {
+        // The request for the previous snapshot was detached when the open
+        // started. The restored document can track new display commits.
+        self.reading_session.notification_in_flight = false;
+    }
+
     pub fn discard_reading_session_notification(&mut self) {
         self.reading_session.discard_notification();
     }

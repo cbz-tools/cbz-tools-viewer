@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 #[derive(Clone, Copy, Default)]
 pub(super) struct ViewerLaunchGeometry {
     pub(super) window_pos: Option<[f32; 2]>,
@@ -15,6 +16,7 @@ pub(super) struct ViewerProcessLaunch {
     pub(super) ipc_initial_path: Option<PathBuf>,
     pub(super) image_order_snapshot: Option<ImageOrderSnapshot>,
     pub(super) geometry: ViewerLaunchGeometry,
+    pub(super) confirm_open: bool,
     pub(super) error_context: &'static str,
     pub(super) resources: PerformanceResources,
     pub(super) app_settings: AppSettings,
@@ -26,6 +28,7 @@ pub(super) struct ViewerProcessLaunch {
 pub(super) fn open_viewer_process_sync(
     launch_args: ViewerProcessLaunch,
     ipc_tx: mpsc::Sender<LibraryIpcRequest>,
+    navigation_snapshot: crate::gpui_port::library_model::NavigationSnapshotReader,
 ) -> Result<()> {
     let server = launch_args
         .connect_library
@@ -84,15 +87,36 @@ pub(super) fn open_viewer_process_sync(
         }
     }
     // The shared Original parser infers ViewerLibrary from the path and pipe.
+    let (startup_tx, startup_rx) = if launch_args.confirm_open {
+        let (tx, rx) = mpsc::channel::<Result<()>>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let mut child = command.spawn()?;
-    let _ = std::thread::Builder::new()
+    let viewer_pid = child.id();
+    let exit_notice = startup_tx.clone();
+    let waiter = std::thread::Builder::new()
         .name("viewer-process-wait".into())
         .spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
+            if let Some(notice) = exit_notice {
+                let error = match status {
+                    Ok(status) => {
+                        anyhow::anyhow!("Viewer exited before confirming startup ({status})")
+                    }
+                    Err(error) => error.into(),
+                };
+                let _ = notice.send(Err(error));
+            }
         });
+    if launch_args.confirm_open {
+        waiter?;
+    }
     if let Some((server, _)) = server {
         start_library_server(
             server,
+            viewer_pid,
             launch_args
                 .ipc_initial_path
                 .as_deref()
@@ -100,7 +124,14 @@ pub(super) fn open_viewer_process_sync(
                 .to_owned(),
             ipc_tx,
             launch_args.image_order_snapshot,
+            startup_tx,
+            navigation_snapshot,
         )?;
+    }
+    if let Some(startup) = startup_rx {
+        startup
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .context("Rebuilt Viewer startup could not be confirmed")??;
     }
     Ok(())
 }

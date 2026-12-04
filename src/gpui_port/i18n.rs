@@ -241,6 +241,7 @@ pub enum TextKey {
     ReturnToUncategorized,
     NewFileNamePrompt,
     NewFileNameHint,
+    InvalidFileName,
     SizeLabel,
     PageCountLabel,
     PageMapUnavailableHud,
@@ -269,7 +270,13 @@ pub enum TextKey {
     NoNextBook,
     FavoriteUpdateFailed,
     DeleteAndNextBook,
+    BookOpenInViewer,
+    BookAccessBusy,
+    BookAccessFailed,
+    BookSourceChanged,
+    BookAccessRuntimeInsideTarget,
     DeleteFailed,
+    DeleteOutcomeUnknown,
     DeleteRangeStartHere,
     DeleteRangeEndHere,
     DeleteRangeClear,
@@ -438,6 +445,7 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::ReturnToUncategorized => "Clear Group",
         TextKey::NewFileNamePrompt => "Enter a new file name.",
         TextKey::NewFileNameHint => "New file name",
+        TextKey::InvalidFileName => "Enter a valid file name.",
         TextKey::SizeLabel => "Size",
         TextKey::PageCountLabel => "Pages",
         TextKey::PageMapUnavailableHud => "Some pages may be unavailable",
@@ -470,7 +478,19 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::NoNextBook => "No next book",
         TextKey::FavoriteUpdateFailed => "Could not update favorites.",
         TextKey::DeleteAndNextBook => "Delete and next book",
+        TextKey::BookOpenInViewer => {
+            "Close the Viewer that has this book open and try deleting it again"
+        }
+        TextKey::BookAccessBusy => "This book is being opened or deleted. Try again shortly",
+        TextKey::BookAccessFailed => "Could not verify access to this book",
+        TextKey::BookSourceChanged => {
+            "The book changed or is no longer open. Reopen it and try again"
+        }
+        TextKey::BookAccessRuntimeInsideTarget => "This folder contains the Viewer lock directory",
         TextKey::DeleteFailed => "Could not delete the book.",
+        TextKey::DeleteOutcomeUnknown => {
+            "The delete outcome is unknown. Reopen the book before trying again."
+        }
         TextKey::DeleteRangeStartHere => "Start delete range here",
         TextKey::DeleteRangeEndHere => "Set delete range end here",
         TextKey::DeleteRangeClear => "Clear delete range",
@@ -757,6 +777,7 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         TextKey::ReturnToUncategorized => Some("未分類に戻す"),
         TextKey::NewFileNamePrompt => Some("新しいファイル名を入力してください"),
         TextKey::NewFileNameHint => Some("新しいファイル名"),
+        TextKey::InvalidFileName => Some("有効なファイル名を入力してください"),
         TextKey::SizeLabel => Some("サイズ"),
         TextKey::PageCountLabel => Some("ページ数"),
         TextKey::PageMapUnavailableHud => Some("一部のページを確認できません"),
@@ -787,7 +808,23 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         TextKey::NoNextBook => Some("次の本はありません"),
         TextKey::FavoriteUpdateFailed => Some("お気に入りを更新できませんでした"),
         TextKey::DeleteAndNextBook => Some("削除して次の本"),
+        TextKey::BookOpenInViewer => {
+            Some("この本を開いている Viewer を閉じてから、もう一度削除してください")
+        }
+        TextKey::BookAccessBusy => {
+            Some("この本を開くか削除する処理が進行中です。少し待ってからやり直してください")
+        }
+        TextKey::BookAccessFailed => Some("この本へのアクセスを確認できませんでした"),
+        TextKey::BookSourceChanged => {
+            Some("本の内容が変わったか、本が閉じられました。開き直してからやり直してください")
+        }
+        TextKey::BookAccessRuntimeInsideTarget => {
+            Some("このフォルダーには Viewer のロック用ディレクトリが含まれています")
+        }
         TextKey::DeleteFailed => Some("削除できませんでした"),
+        TextKey::DeleteOutcomeUnknown => {
+            Some("削除結果を確認できませんでした。再試行するには本を開き直してください。")
+        }
         TextKey::DeleteRangeStartHere => Some("ここから削除範囲を開始"),
         TextKey::DeleteRangeEndHere => Some("ここまでを削除範囲にする"),
         TextKey::DeleteRangeClear => Some("削除範囲をクリア"),

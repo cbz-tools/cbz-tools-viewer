@@ -1,7 +1,15 @@
 use super::*;
 impl LibraryWindow {
+    fn history_save_decision_pending(&self) -> bool {
+        matches!(
+            self.pending_confirmation.as_deref(),
+            Some(LibraryConfirmation::AddedHistorySaveFailed)
+        )
+    }
+
     pub(super) fn schedule_added_history_save(&mut self, cx: &mut Context<Self>) {
-        if self.added_history_save_running
+        if self.history_save_decision_pending()
+            || self.added_history_save_running
             || (!self.added_history_store.has_pending_save()
                 && !self.added_history_store.has_external_change())
         {
@@ -84,10 +92,7 @@ impl LibraryWindow {
                                         "Failed to save Added History at operation {attempted_revision}: {error}. Changes remain unsaved."
                                     );
                                     if was_closing {
-                                        this.pending_confirmation =
-                                            Some(LibraryConfirmation::AddedHistorySaveFailed);
-                                        this.confirmation_choice =
-                                            LibraryConfirmationChoice::Confirm;
+                                        this.open_library_confirmation(LibraryConfirmation::AddedHistorySaveFailed, cx);
                                     }
                                 } else {
                                     this.status = format!(
@@ -136,6 +141,9 @@ impl LibraryWindow {
     }
 
     pub(super) fn reload_added_history_if_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history_save_decision_pending() {
+            return false;
+        }
         if self.added_history_save_failed {
             let current_stamp = self.added_history_store.current_stamp_state();
             if self.added_history_failed_stamp == Some(current_stamp) {
@@ -153,12 +161,18 @@ impl LibraryWindow {
         false
     }
 
-    pub(super) fn retry_added_history_save_and_close(&mut self, cx: &mut Context<Self>) {
-        self.pending_confirmation = None;
+    pub(super) fn retry_added_history_save_and_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.added_history_save_failed = false;
         self.added_history_failed_stamp = None;
         self.close_after_added_history_save = true;
         self.schedule_added_history_save(cx);
+        if !self.added_history_save_running {
+            crate::platform::close_window(window, cx);
+        }
         cx.notify();
     }
 
@@ -167,7 +181,7 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_confirmation = None;
+        self.added_history_store.discard_pending_save();
         self.close_after_added_history_save = false;
         self.added_history_save_failed = false;
         self.added_history_failed_stamp = None;

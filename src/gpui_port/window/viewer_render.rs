@@ -50,7 +50,6 @@ impl Render for ViewerWindow {
                 .into_any_element()
         };
         let progress_row = self.render_progress_row(fullscreen, overlay_visible);
-        let (delete_dialog, range_dialog) = self.render_confirmation_dialogs();
         let fullscreen_activity = self.render_fullscreen_activity(fullscreen, top_hover_end, cx);
         let pages =
             self.render_canvas_pages(pages, fullscreen, retained_book_display, cx.entity(), cx);
@@ -60,8 +59,6 @@ impl Render for ViewerWindow {
                 controls_row,
                 progress_row,
                 fullscreen_activity,
-                delete_dialog,
-                range_dialog,
                 fullscreen,
                 overlay_visible,
                 viewport_height,
@@ -72,22 +69,6 @@ impl Render for ViewerWindow {
 }
 
 impl ViewerWindow {
-    fn render_confirmation_dialogs(&self) -> (Option<AnyElement>, Option<AnyElement>) {
-        let visible = self.delete_book_dialog_open || self.page_range_dialog_open;
-        let dialogs = visible.then(|| {
-            self.dialogs
-                .clone()
-                .cached(
-                    gpui_kit::StyleRefinement::default()
-                        .absolute()
-                        .inset_0()
-                        .size_full(),
-                )
-                .into_any_element()
-        });
-        (dialogs, None)
-    }
-
     fn render_progress_row(&self, fullscreen: bool, overlay_visible: bool) -> Option<AnyElement> {
         (!fullscreen || overlay_visible).then(|| self.progress_row.clone().into_any_element())
     }
@@ -102,20 +83,14 @@ impl ViewerWindow {
                     if window.is_window_active() && this.reload_app_settings_if_changed() {
                         cx.notify();
                     }
-                    if !window.is_window_active() {
-                        this.dialogs.update(cx, |dialogs, _| dialogs.reset_keys());
-                        if this.title_selection_dragging {
-                            this.title_selection_dragging = false;
-                            cx.notify();
-                        }
+                    if !window.is_window_active() && this.title_selection_dragging {
+                        this.title_selection_dragging = false;
+                        cx.notify();
                     }
                 }));
         }
         #[cfg(target_os = "windows")]
-        crate::platform::windows_window::install_caption_keyboard_menu_handler(
-            window,
-            !self.delete_book_dialog_open && !self.page_range_dialog_open,
-        );
+        crate::platform::windows_window::install_caption_keyboard_menu_handler(window, true);
         #[cfg(windows)]
         crate::platform::windows_window::sync_native_titlebar_theme(
             window,

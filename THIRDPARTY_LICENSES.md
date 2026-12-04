@@ -6,9 +6,9 @@ It is not intended to be a comprehensive license inventory of Rust crate depende
 ## Lucide icons
 
 - Purpose: The GPUI Kit default icons and selected additional icons embedded by the GPUI application
-- Source: `gpui-kit-assets 0.11.0`, which bundles Lucide SVG assets
+- Source: `gpui-kit-assets 0.12.0`, which bundles Lucide SVG assets
 - License: ISC; icons derived from Feather are additionally under MIT. Copyright (c) 2026 Lucide Icons and Contributors; Feather-derived icons copyright (c) 2013-present Cole Bemis.
-- Upstream license file: `gpui-kit-assets-0.11.0/LICENSE-LUCIDE`
+- Upstream license file: `gpui-kit-assets-0.12.0/LICENSE-LUCIDE`
 - Source: [Lucide](https://lucide.dev/)
 
 The Lucide assets are distributed under the following ISC License:
@@ -81,7 +81,7 @@ SOFTWARE.
 - Source: [cbz-tools-optimizer theme assets](https://github.com/cbz-tools/cbz-tools-optimizer/tree/master/crates/gui/assets/themes), filtered from the upstream GPUI Kit v0.7.3 theme set
 - Upstream source: [GPUI Kit v0.7.3 themes](https://github.com/longbridge/gpui-kit/tree/v0.7.3/themes)
 - License and copyright: Apache License 2.0; Copyright 2024–2026 Longbridge. The full license text is included at `assets/fonts/Apache-2.0.txt`
-- Scope: Each JSON file keeps the upstream theme definition and attribution, with the optimizer's one-theme-per-file filtering. GPUI Kit 0.11.0 is used by the application; the palette source version is intentionally retained as in Optimizer.
+- Scope: Each JSON file keeps the upstream theme definition and attribution, with the optimizer's one-theme-per-file filtering. GPUI Kit 0.12.0 is used by the application; the palette source version is intentionally retained as in Optimizer.
 
 ## libjpeg-turbo / TurboJPEG
 

@@ -108,8 +108,8 @@ use gpui_kit::{
     IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, NavigationDirection,
     ObjectFit, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent, ScrollSource,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, TextRun, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, application, div, fill, img, point, px,
-    relative, rgb, rgba, size,
+    WeakEntity, Window, WindowBounds, WindowOptions, application, div, img, point, px, relative,
+    rgb, rgba, size,
 };
 use image::{Delay, Frame, RgbaImage};
 use lru::LruCache;

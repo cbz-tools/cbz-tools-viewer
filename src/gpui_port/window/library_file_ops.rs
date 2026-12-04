@@ -1,4 +1,6 @@
 use super::*;
+use gpui_kit::component::dialog::DialogEntrance;
+
 impl LibraryWindow {
     pub(super) fn selected_paths(&self) -> Vec<PathBuf> {
         self.paths_at_visible_indices(&self.model.effective_selection())
@@ -19,35 +21,6 @@ impl LibraryWindow {
             .filter(|entry| matches!(entry, LibraryEntry::Archive(_)))
             .map(|entry| entry.path().to_path_buf())
             .collect()
-    }
-
-    pub(super) fn book_settings_targets_at_visible_indices(
-        &self,
-        indices: &[usize],
-    ) -> Vec<(BookId, PathBuf)> {
-        let mut indices = indices.to_vec();
-        indices.sort_unstable();
-        indices.dedup();
-        let mut targets = Vec::new();
-        for entry in indices
-            .iter()
-            .filter_map(|&at| self.model.visible_entry(at))
-            .filter(|entry| {
-                matches!(
-                    entry,
-                    LibraryEntry::Archive(_) | LibraryEntry::FolderBook(_)
-                )
-            })
-        {
-            let Some(id) = entry.thumb_id() else {
-                continue;
-            };
-            if targets.iter().any(|(existing, _)| existing == &id) {
-                continue;
-            }
-            targets.push((id, entry.path().to_path_buf()));
-        }
-        targets
     }
 
     pub(super) fn sync_selected_path(&mut self) {
@@ -327,6 +300,7 @@ impl LibraryWindow {
             );
             self.model.favorites = FavoriteStore::load();
         }
+        self.model.publish_navigation_snapshot();
         match crate::infra::kind_group_store::rename_override(
             &old_path.to_string_lossy(),
             &new_path.to_string_lossy(),
@@ -387,6 +361,16 @@ impl LibraryWindow {
         });
         self.thumbnail_store
             .bump_history_path_generation(&normalized);
+    }
+
+    pub(super) fn purge_deleted_book_settings(&mut self, paths: &[PathBuf]) -> anyhow::Result<()> {
+        for path in paths {
+            self.model.remove_book_settings_at_exact_path(path);
+        }
+        if !paths.is_empty() {
+            SettingsStore::purge_removed_paths_from_disk(paths.iter().map(PathBuf::as_path))?;
+        }
+        Ok(())
     }
 
     pub(super) fn cleanup_deleted_path(
@@ -546,10 +530,13 @@ impl LibraryWindow {
             );
             self.model.favorites = FavoriteStore::load();
         }
-        if remove_descendants {
-            self.model.remove_entries_under_paths(&[path.to_path_buf()]);
+        let removed_entries = if remove_descendants {
+            self.model.remove_entries_under_paths(&[path.to_path_buf()])
         } else {
-            self.model.remove_entries_by_paths(&[path.to_path_buf()]);
+            self.model.remove_entries_by_paths(&[path.to_path_buf()])
+        };
+        if removed_favorite && !removed_entries {
+            self.model.publish_navigation_snapshot();
         }
         for history in &mut self.model.session.history {
             if history.normalized_path.is_empty() {
@@ -580,10 +567,6 @@ impl LibraryWindow {
             if added_history_changed {
                 self.schedule_added_history_save(cx);
             }
-        }
-        if !matches!(entry.as_ref(), Some(LibraryEntry::ImageFile(_))) {
-            SettingsStore::remove_path_from_disk(path);
-            self.model.remove_book_settings(path);
         }
         match crate::infra::kind_group_store::remove_overrides_bulk(&[path
             .to_string_lossy()
@@ -697,6 +680,9 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
         let Some((path, target_book_id, target_revision)) = self
             .model
             .visible_entry(visible_index)
@@ -713,38 +699,73 @@ impl LibraryWindow {
             cx.notify();
             return;
         };
+        let Ok((physical_target, revision)) = rename_file_identity(&path) else {
+            self.status = "Rename target changed; select the file again".into();
+            cx.notify();
+            return;
+        };
+        if revision != target_revision {
+            self.status = "Rename target changed; select the file again".into();
+            cx.notify();
+            return;
+        }
         let language = self.app_settings.ui_language;
-        let parent = cx.entity();
-        let initial = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let cursor_position = initial.chars().count() as u32;
-        let dialog = cx.new(|cx| RenameWindow {
-            parent,
-            target_path: path,
-            target_book_id,
-            target_revision,
-            input: cx.new(|cx| {
+        let parent = cx.weak_entity();
+        let library_focus = self.focus.clone();
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let initial = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let cursor_position = initial.chars().count() as u32;
+            let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(tr(language, TextKey::NewFileNameHint))
                     .default_value(initial)
-            }),
-            language,
-            focus: cx.focus_handle(),
+            });
+            input.update(cx, |input, cx| {
+                input.set_cursor_position(
+                    gpui_kit::component::input::Position::new(0, cursor_position),
+                    window,
+                    cx,
+                );
+            });
+            let dialog = cx.new(|cx: &mut Context<RenameWindow>| RenameWindow {
+                _input_subscription: cx.subscribe_in(&input, window, RenameWindow::on_input),
+                parent,
+                target_path: path,
+                target_book_id,
+                target_revision,
+                physical_target,
+                input: input.clone(),
+                language,
+                invalid_stem: false,
+            });
+            // The triggering menu has dismissed. Give Kit the Library's stable return focus.
+            window.focus(&library_focus, cx);
+            let dialog_input = input.clone();
+            window.open_dialog(cx, move |shell, _, cx| {
+                let cancel_input = dialog_input.clone();
+                shell
+                    .title(edit_dialog_title(language, TextKey::RenameTitle, cx))
+                    .close_button(false)
+                    .width(px(520.))
+                    .centered()
+                    .entrance(DialogEntrance::None)
+                    .overlay(false)
+                    .overlay_closable(false)
+                    .on_ok(|_, _, _| false)
+                    .on_cancel(move |_, window, cx| {
+                        !edit_input_is_composing(&cancel_input, window, cx)
+                    })
+                    .child(dialog.clone())
+                    .footer(RenameWindow::footer(&dialog, cx))
+            });
+            window.focus(&input.read(cx).focus_handle(cx), cx);
         });
-        let input = dialog.read(cx).input.clone();
-        input.update(cx, |input, cx| {
-            input.set_cursor_position(
-                gpui_kit::component::input::Position::new(0, cursor_position),
-                window,
-                cx,
-            );
-        });
-        let focus = dialog.read(cx).input.read(cx).focus_handle(cx);
-        self.rename_dialog = Some(dialog);
-        window.focus(&focus, cx);
-        cx.notify();
     }
 
     pub(super) fn copy_selected(&mut self, cx: &mut Context<Self>) {
@@ -773,26 +794,161 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.paths_at_visible_indices(&indices).is_empty() {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
             return;
         }
-        self.pending_confirmation = Some(LibraryConfirmation::Delete(indices));
-        self.confirmation_choice = LibraryConfirmationChoice::Confirm;
-        window.focus(&self.confirmation_action_focus, cx);
+        match self.capture_library_targets(indices, false) {
+            Ok(targets) if !targets.is_empty() => {
+                self.open_library_confirmation(LibraryConfirmation::Delete(targets), cx);
+            }
+            Ok(_) => {}
+            Err(error) => self.report_confirmation_target_error(error, cx),
+        }
+    }
+
+    fn capture_library_targets(
+        &self,
+        mut indices: Vec<usize>,
+        books_only: bool,
+    ) -> anyhow::Result<Vec<LibraryActionTarget>> {
+        use anyhow::Context as _;
+
+        indices.sort_unstable();
+        indices.dedup();
+        let mut targets = Vec::new();
+        let mut paths = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for index in indices {
+            let entry = self
+                .model
+                .visible_entry(index)
+                .context("Selection changed")?;
+            if books_only && !entry.is_favorite_target() {
+                continue;
+            }
+            let path = entry.path();
+            if !paths.insert(path.as_os_str()) {
+                continue;
+            }
+            let (kind, id, modified) = LibraryActionKind::from_entry(entry);
+            anyhow::ensure!(ids.insert(id), "Conflicting book ID for {}", path.display());
+            let (identity, metadata) = library_path_identity(path, kind.is_directory())
+                .with_context(|| format!("Cannot inspect {}", path.display()))?;
+            anyhow::ensure!(
+                identity.is_available(),
+                "No file identity for {}",
+                path.display()
+            );
+            let actual_modified = metadata
+                .modified()
+                .with_context(|| format!("Cannot read modification time for {}", path.display()))?;
+            anyhow::ensure!(
+                modified == Some(actual_modified)
+                    && (kind.is_directory() || metadata.len() == entry.size()),
+                "Library entry changed: {}",
+                path.display()
+            );
+            targets.push(LibraryActionTarget {
+                id: id.clone(),
+                path: path.to_path_buf(),
+                title: entry.title().to_owned(),
+                kind,
+                size: entry.size(),
+                modified: actual_modified,
+                identity,
+            });
+        }
+        Ok(targets)
+    }
+
+    fn verify_library_targets(
+        &self,
+        targets: &[LibraryActionTarget],
+        deleting: bool,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let entries: HashMap<_, _> = self
+            .model
+            .entries
+            .iter()
+            .map(|entry| (entry.path().as_os_str(), entry))
+            .collect();
+        // Delete's existing Library/history cleanup uses selection-normalized paths.
+        // Reject ambiguous names before it can invalidate a different entry.
+        if deleting {
+            use crate::util::path_eq::normalize_path_for_selection;
+            let mut selected_counts: HashMap<_, _> = targets
+                .iter()
+                .map(|target| (normalize_path_for_selection(&target.path), 0usize))
+                .collect();
+            for entry in &self.model.entries {
+                if let Some(count) =
+                    selected_counts.get_mut(&normalize_path_for_selection(entry.path()))
+                {
+                    *count += 1;
+                }
+            }
+            anyhow::ensure!(
+                selected_counts.values().all(|&count| count == 1),
+                "A delete target has an ambiguous or missing Library path"
+            );
+        }
+        for target in targets {
+            let path = &target.path;
+            let entry = entries
+                .get(path.as_os_str())
+                .with_context(|| format!("Library entry is missing: {}", path.display()))?;
+            let (kind, id, modified) = LibraryActionKind::from_entry(entry);
+            anyhow::ensure!(
+                kind == target.kind
+                    && id == &target.id
+                    && modified == Some(target.modified)
+                    && entry.size() == target.size,
+                "Library entry changed: {}",
+                path.display()
+            );
+            target
+                .verify_source()
+                .with_context(|| format!("Source changed: {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn report_confirmation_target_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        self.status =
+            format!("{error:#}. Refresh the Library if needed and reopen the confirmation.");
         cx.notify();
     }
 
-    pub(super) fn commit_delete_selected(
+    fn commit_delete_selected(
         &mut self,
-        mut indices: Vec<usize>,
+        targets: &[LibraryActionTarget],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        indices.sort_unstable();
-        indices.dedup();
-        let paths = self.paths_at_visible_indices(&indices);
-        if paths.is_empty() {
-            return;
-        }
+        use anyhow::Context as _;
+
+        let delete_guard = match crate::gpui_port::book_access::DeleteGuard::for_library(
+            targets.iter().map(|target| {
+                (
+                    target.path.as_path(),
+                    target.kind.is_directory(),
+                    target.kind == LibraryActionKind::Image,
+                )
+            }),
+        ) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let Some(target) = targets.first() else {
+                    return;
+                };
+                self.status = error.feedback(self.app_settings.ui_language, &target.path);
+                self.show_library_notification(self.status.clone(), None, window, cx);
+                cx.notify();
+                return;
+            }
+        };
 
         let mut remaining_visible_paths = self
             .model
@@ -823,26 +979,52 @@ impl LibraryWindow {
         });
         let mut deleted_paths = Vec::new();
         let mut deleted_history_paths = Vec::new();
-        let mut deleted_directory = false;
         let mut error = None;
-        for path in &paths {
-            if self.model.entries.iter().any(|entry| {
-                matches!(
-                    entry,
-                    LibraryEntry::VideoFile(video) if video.path.as_ref() == path.as_path()
-                )
-            }) {
+        let mut settings_cleanup_error = None;
+        let mut removed_settings = Vec::new();
+        let mut saved =
+            crate::domain::archive_settings::SavedBookPaths::load(self.model.book_settings.paths());
+        for target in targets {
+            let path = &target.path;
+            if target.kind == LibraryActionKind::Video {
                 tracing::debug!(path = %path.display(), "video delete");
             }
-            let was_directory = path.is_dir();
-            deleted_directory |= was_directory;
-            if let Err(delete_error) = crate::infra::fs::delete_path(path) {
+            let was_directory = target.kind.is_directory();
+            // Earlier deletes may have taken time. Recheck the entry before calling
+            // the typed path-based operation, without reinterpreting a file as a directory.
+            let mut settings = None;
+            let result = target
+                .verify_source()
+                .with_context(|| {
+                    format!(
+                        "Source changed: {}. Reopen the confirmation",
+                        path.display()
+                    )
+                })
+                .and_then(|()| {
+                    settings =
+                        Some(saved.capture(path, was_directory, delete_guard.removal_key(path)));
+                    if was_directory {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    }
+                    .with_context(|| format!("Could not delete {}", path.display()))
+                });
+            if let Err(delete_error) = result {
+                if let Some(settings) = settings.filter(|_| was_directory) {
+                    let (paths, resolution) = settings.removed_paths(true, None);
+                    removed_settings.extend(paths);
+                    if let Err(error) = resolution {
+                        tracing::warn!(%error, path = %path.display(), "partial delete settings cleanup failed");
+                    }
+                }
                 tracing::error!(
                     "delete failed: {} kind={} — {delete_error}",
                     path.display(),
                     if was_directory { "folder" } else { "file" }
                 );
-                error = Some(anyhow::Error::from(delete_error));
+                error = Some(delete_error);
                 break;
             }
             tracing::info!(
@@ -850,6 +1032,16 @@ impl LibraryWindow {
                 path.display(),
                 if was_directory { "folder" } else { "file" }
             );
+            let incarnation = delete_guard.record_removal(path);
+            let resolution = settings.map_or(Ok(()), |settings| {
+                let (paths, resolution) = settings.removed_paths(false, None);
+                removed_settings.extend(paths);
+                resolution
+            });
+            if let Err(error) = incarnation.map_err(anyhow::Error::from).and(resolution) {
+                tracing::warn!(%error, path = %path.display(), "deleted book settings cleanup failed");
+                settings_cleanup_error = Some(format!("{}: {error:#}", path.display()));
+            }
             deleted_paths.push(path.clone());
             if let Some(deleted_index) = remaining_visible_paths.iter().position(|candidate| {
                 crate::util::path_eq::paths_equivalent_for_selection(candidate, path)
@@ -878,6 +1070,11 @@ impl LibraryWindow {
                 crate::util::path_eq::normalize_path_for_selection(path),
                 remove_descendants,
             ));
+        }
+        let purge = self.purge_deleted_book_settings(&removed_settings);
+        if let Err(error) = saved.read_error.take().map_or(Ok(()), Err).and(purge) {
+            tracing::warn!(%error, "deleted book settings cleanup failed");
+            settings_cleanup_error = Some(format!("{error:#}"));
         }
         if !deleted_paths.is_empty() {
             self.reload_added_history_if_changed(cx);
@@ -917,12 +1114,31 @@ impl LibraryWindow {
             self.model.mark_selection_changed();
             self.sync_selected_path();
             self.model.flush();
-            self.status = match error {
-                Some(error) => format!("File operation failed: {error:#}"),
-                None => format!("Deleted {} item(s)", deleted_paths.len()),
-            };
+            if let Some(cleanup_error) = settings_cleanup_error {
+                self.status = format!(
+                    "Deleted {} item(s). Book settings cleanup failed: {cleanup_error}",
+                    deleted_paths.len()
+                );
+                if let Some(error) = error {
+                    self.status
+                        .push_str(&format!("\nFurther deletion failed: {error:#}"));
+                }
+                self.show_library_notification(self.status.clone(), None, window, cx);
+            } else if let Some(error) = error {
+                self.status = format!(
+                    "Deleted {} item(s). Further deletion failed: {error:#}",
+                    deleted_paths.len()
+                );
+            } else {
+                self.status = format!("Deleted {} item(s)", deleted_paths.len());
+                self.show_library_notification(
+                    self.status.clone(),
+                    Some(Duration::from_secs(2)),
+                    window,
+                    cx,
+                );
+            }
             cx.notify();
-            let _ = deleted_directory;
         } else if let Some(error) = error {
             self.after_file_operation(Err(error), cx);
         } else {
@@ -945,51 +1161,61 @@ impl LibraryWindow {
         }
     }
 
-    pub(super) fn reset_selected_book_settings(&mut self, cx: &mut Context<Self>) {
-        self.begin_reset_book_settings(self.model.effective_selection(), cx);
-    }
-
     pub(super) fn begin_reset_book_settings(
         &mut self,
         indices: Vec<usize>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let indices = indices
-            .into_iter()
-            .filter(|&at| {
-                self.model.visible_entry(at).is_some_and(|entry| {
-                    matches!(
-                        entry,
-                        LibraryEntry::Archive(_) | LibraryEntry::FolderBook(_)
-                    ) && entry.thumb_id().is_some()
-                })
-            })
-            .collect::<Vec<_>>();
-        if indices.is_empty() {
-            self.status = "Select one or more books first".into();
-            cx.notify();
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
             return;
         }
-        self.pending_confirmation = Some(LibraryConfirmation::ResetBookSettings(indices));
-        self.confirmation_choice = LibraryConfirmationChoice::Confirm;
-        cx.notify();
+        match self.capture_library_targets(indices, true) {
+            Ok(targets) if !targets.is_empty() => {
+                self.open_library_confirmation(LibraryConfirmation::ResetBookSettings(targets), cx);
+            }
+            Ok(_) => {
+                self.status = "Select one or more books first".into();
+                cx.notify();
+            }
+            Err(error) => self.report_confirmation_target_error(error, cx),
+        }
     }
 
-    pub(super) fn confirm_pending_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.pending_confirmation.take() else {
-            return;
-        };
-        self.confirmation_choice = LibraryConfirmationChoice::Confirm;
+    pub(super) fn confirm_library_action(
+        &mut self,
+        action: &LibraryConfirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
-            LibraryConfirmation::Delete(indices) => self.commit_delete_selected(indices, cx),
-            LibraryConfirmation::ResetBookSettings(indices) => {
-                let targets = self.book_settings_targets_at_visible_indices(&indices);
-                if targets.is_empty() {
-                    window.focus(&self.focus, cx);
+            LibraryConfirmation::Delete(targets)
+            | LibraryConfirmation::ResetBookSettings(targets) => {
+                if let Err(error) = self.verify_library_targets(
+                    targets,
+                    matches!(action, LibraryConfirmation::Delete(_)),
+                ) {
+                    self.report_confirmation_target_error(error, cx);
                     return;
                 }
-                for (id, path) in &targets {
-                    SettingsStore::remove_path_from_disk(path);
+            }
+            LibraryConfirmation::UnregisterDirectory(_)
+            | LibraryConfirmation::AddedHistorySaveFailed => {}
+        }
+        match action {
+            LibraryConfirmation::Delete(targets) => {
+                self.commit_delete_selected(targets, window, cx)
+            }
+            LibraryConfirmation::ResetBookSettings(targets) => {
+                if let Err(error) = SettingsStore::remove_confirmed_paths_from_disk(
+                    targets.iter().map(|target| target.path.as_path()),
+                ) {
+                    self.status = format!("Could not reset book settings: {error:#}");
+                    cx.notify();
+                    return;
+                }
+                for target in targets {
+                    let id = &target.id;
                     self.remove_cached_thumbnail(id, cx);
                     self.thumbnail_store.clear_ready(id);
                     self.thumbnail_store.clear_loading(id);
@@ -1002,51 +1228,36 @@ impl LibraryWindow {
                 }
                 {
                     let _artifact_guard = self.artifact_gate.write();
-                    for (id, _) in &targets {
+                    for target in targets {
+                        let id = &target.id;
                         crate::infra::cache::remove_disk_thumbs_by_id(id);
                         crate::infra::cache::remove_disk_page_maps_by_id(id);
                         crate::infra::cache::remove_artifact_failures_by_id(id);
                     }
                 }
-                for (_, path) in &targets {
+                for target in targets {
+                    let path = &target.path;
                     self.clear_history_thumbnail_state_for_path(path, cx);
-                    self.model.remove_book_settings(path);
+                    self.model.remove_book_settings_at_exact_path(path);
                 }
                 self.model.rebuild_visible();
-                for (id, _) in &targets {
+                for target in targets {
+                    let id = &target.id;
                     self.update_background_thumbnail_job_for(id, cx);
                 }
                 self.status = format!("Reset settings of {} book(s)", targets.len());
                 cx.notify();
             }
             LibraryConfirmation::UnregisterDirectory(path) => {
-                self.model.unpin_directory(&path);
+                if let Err(error) = self.model.unpin_directory(path) {
+                    self.report_confirmation_target_error(error, cx);
+                }
                 cx.notify();
             }
             LibraryConfirmation::AddedHistorySaveFailed => {
-                self.retry_added_history_save_and_close(cx);
+                self.retry_added_history_save_and_close(window, cx);
             }
         }
-        window.focus(&self.focus, cx);
-    }
-
-    pub(super) fn cancel_pending_confirmation(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_confirmation = None;
-        self.confirmation_choice = LibraryConfirmationChoice::Confirm;
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    pub(super) fn move_confirmation_choice(&mut self, to_cancel: bool) {
-        self.confirmation_choice = if to_cancel {
-            LibraryConfirmationChoice::Cancel
-        } else {
-            LibraryConfirmationChoice::Confirm
-        };
     }
 
     pub(super) fn group_selected(&mut self, group: Option<&str>, cx: &mut Context<Self>) {
@@ -1067,61 +1278,75 @@ impl LibraryWindow {
         cx.notify();
     }
 
-    pub(super) fn assign_group_indices(
-        &mut self,
-        indices: &[usize],
-        group: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let paths = self.archive_paths_at_visible_indices(indices);
-        self.assign_group_paths(&paths, group, cx);
-    }
-
     pub(super) fn open_group_dialog(
         &mut self,
         _at: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let indices = self
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
+        let books = self
             .model
             .effective_selection()
             .into_iter()
-            .filter(|&index| {
-                self.model
-                    .visible_entry(index)
-                    .is_some_and(|entry| matches!(entry, LibraryEntry::Archive(_)))
+            .filter_map(|index| match self.model.visible_entry(index) {
+                Some(LibraryEntry::Archive(book)) => Some(book),
+                _ => None,
             })
             .collect::<Vec<_>>();
-        if indices.is_empty() {
+        if books.is_empty() {
             self.status = "Select one or more archives first".into();
             cx.notify();
             return;
         }
         let language = self.app_settings.ui_language;
-        let parent = cx.entity();
-        let dialog = cx.new(|cx| {
+        let targets = if let [book] = books.as_slice() {
+            book.title.to_string()
+        } else {
+            tr(language, TextKey::GroupTargetsSentence).replacen("{}", &books.len().to_string(), 1)
+        };
+        let paths = books.iter().map(|book| book.path.to_path_buf()).collect();
+        let parent = cx.weak_entity();
+        let library_focus = self.focus.clone();
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr(language, TextKey::GroupNameHint))
             });
-            let input_subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
-            GroupDialogWindow {
+            let dialog = cx.new(|cx: &mut Context<GroupDialogWindow>| GroupDialogWindow {
+                _input_subscription: cx.subscribe_in(&input, window, GroupDialogWindow::on_input),
                 parent,
-                indices,
-                input,
-                _input_subscription: input_subscription,
+                paths,
+                targets,
+                input: input.clone(),
                 language,
-                focus: cx.focus_handle(),
-            }
+            });
+            // The triggering menu has dismissed. Give Kit the Library's stable return focus.
+            window.focus(&library_focus, cx);
+            let dialog_input = input.clone();
+            window.open_dialog(cx, move |shell, _, cx| {
+                let cancel_input = dialog_input.clone();
+                shell
+                    .title(edit_dialog_title(language, TextKey::GroupSettingsTitle, cx))
+                    .close_button(false)
+                    .width(px(464.))
+                    .centered()
+                    .entrance(DialogEntrance::None)
+                    .overlay(false)
+                    .overlay_closable(false)
+                    .on_ok(|_, _, _| false)
+                    .on_cancel(move |_, window, cx| {
+                        !edit_input_is_composing(&cancel_input, window, cx)
+                    })
+                    .child(dialog.clone())
+                    .footer(GroupDialogWindow::footer(&dialog, cx))
+            });
+            window.focus(&input.read(cx).focus_handle(cx), cx);
         });
-        let focus = dialog.read(cx).input.read(cx).focus_handle(cx);
-        self.group_dialog = Some(dialog);
-        window.focus(&focus, cx);
-        cx.notify();
     }
 
     pub(super) fn open_properties(
@@ -1130,6 +1355,9 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
         let language = self.app_settings.ui_language;
         let path = entry.path();
         let name = path
@@ -1196,19 +1424,25 @@ impl LibraryWindow {
                 height_lines: 1,
             });
         }
-        let parent = cx.entity();
-        let dialog = cx.new(|cx| PropertiesWindow {
-            parent,
-            rows,
-            language,
-            focus: cx.focus_handle(),
-            title_close_focus: cx.focus_handle(),
-            close_focus: cx.focus_handle(),
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let initial_focus = cx.focus_handle();
+            let close_focus = initial_focus.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .title(tr(language, TextKey::PropertiesTitle))
+                    .width(px(500.))
+                    .centered()
+                    .entrance(DialogEntrance::None)
+                    .overlay(false)
+                    .overlay_closable(false)
+                    .child(property_rows(&rows, language))
+                    .footer(information_dialog_close(language, &close_focus))
+            });
+            window.focus(&initial_focus, cx);
         });
-        let focus = dialog.read(cx).close_focus.clone();
-        self.properties_dialog = Some(dialog);
-        window.focus(&focus, cx);
-        cx.notify();
     }
 
     pub(super) fn run_external_tool_for_context(

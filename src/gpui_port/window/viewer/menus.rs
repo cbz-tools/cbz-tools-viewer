@@ -273,10 +273,14 @@ pub(super) fn add_viewer_page_actions(
                 menu = menu.item(
                     PopupMenuItem::new(range_label)
                         .icon(Icon::empty())
-                        .on_click(move |_, _, cx| {
-                            range_view.update(cx, |this, cx| {
-                                this.delete_selected_pages(cx, false);
-                            })
+                        .on_click(move |_, window, cx| {
+                            // Let the menu restore its trigger before Root captures return focus.
+                            let viewer = range_view.downgrade();
+                            window.defer(cx, move |window, cx| {
+                                let _ = viewer.update(cx, |this, cx| {
+                                    this.delete_selected_pages(window, cx, false);
+                                });
+                            });
                         }),
                 );
                 let clear_view = view.clone();

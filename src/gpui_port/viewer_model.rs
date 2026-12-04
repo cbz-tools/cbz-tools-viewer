@@ -39,7 +39,7 @@ use crate::{
         },
         ipc_contract::{AdjacentBook, ViewerBookState},
         page::ImageFormatHint,
-        page_map::BookPageMap,
+        page_map::{BookPageMap, SourceRevision},
         performance::{SPAD_RAM_RATIO_MAX_PERCENT, SPAD_RAM_RATIO_MIN_PERCENT},
     },
     infra::{
@@ -561,6 +561,7 @@ pub(super) struct BoundaryPreviewReadyView<'a> {
 
 pub struct ViewerDocument {
     pub path: PathBuf,
+    pub(super) opened_source_revision: SourceRevision,
     pub page_entry_names: Vec<String>,
     pub page_count: u32,
     initial_load_pending: bool,
@@ -629,6 +630,7 @@ pub struct ViewerDocument {
     requests: HashMap<u64, u32>,
     interactive_request_plan_cache: Option<InteractiveRequestPlanCache>,
     spad_schedules: HashMap<(bool, PathBuf), SpadBookSchedule>,
+    pub(super) open_book: super::book_access::OpenBook,
 }
 
 pub(super) struct NavigationInputSnapshot {
@@ -1171,8 +1173,19 @@ impl ViewerDocument {
         self.refresh_background_streaming();
     }
 
+    pub(super) fn source_revision(path: &Path) -> SourceRevision {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return SourceRevision::Unknown;
+        };
+        match metadata.modified() {
+            Ok(modified) => SourceRevision::from_file_state(metadata.len(), Some(modified)),
+            Err(_) => SourceRevision::Unknown,
+        }
+    }
+
     pub(super) fn open(
         path: PathBuf,
+        open_book: super::book_access::OpenBook,
         override_settings: FileSettings,
         options: ViewerDocumentOpenOptions,
     ) -> Result<Self> {
@@ -1193,6 +1206,7 @@ impl ViewerDocument {
         // a book after a navigation reply. Resolving storage can pump Win32 messages.
         let spad_early_start_threshold_percent = prepare_spad_storage
             .then(|| crate::infra::worker::spad_early_start_threshold_percent(&path));
+        let opened_source_revision = Self::source_revision(&path);
         let page_entry_names = viewer_page_entry_names(&path).unwrap_or_default();
         let page_display_labels = viewer_page_display_labels(&path).unwrap_or_default();
         // The shared AutoSpreadPlan from the domain layer is authoritative.
@@ -1255,6 +1269,7 @@ impl ViewerDocument {
             .unwrap_or_default();
         Ok(Self {
             path,
+            opened_source_revision,
             page_entry_names,
             // Public keeps the model count unknown until the first display
             // result (or a matching SPAD batch) supplies it.
@@ -1328,6 +1343,7 @@ impl ViewerDocument {
             requests: HashMap::new(),
             interactive_request_plan_cache: None,
             spad_schedules: HashMap::new(),
+            open_book,
         })
     }
 
@@ -2069,7 +2085,11 @@ impl ViewerDocument {
         direction: ReadingDirection,
         settings: &mut SettingsStore,
     ) {
-        settings.set_reading_direction_override(self.path.clone(), Some(direction));
+        settings.set_reading_direction_override(
+            self.path.clone(),
+            self.open_book.source(),
+            Some(direction),
+        );
         if self.direction != direction {
             self.mark_navigation_changed();
         }

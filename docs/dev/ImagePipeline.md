@@ -172,7 +172,7 @@ L2の内部型は `BgraPageCache`、`BgraReadyEntrySnapshot`、`TooLargeForBgBgr
 
 ### Viewer静止画RenderImage生成のスレッド境界
 
-Viewer静止画の`render_image_shared_cancellable()`は、L2 hit、新規decode結果、Future、SPAD本移動後の共通生成Workerから呼ぶ。Worker入力はBGRA8 `Arc<Vec<FrameData>>`、`max_texture_side`、取消フラグであり、GPUI `RenderImage`生成はCPUのみで行う。gpui-pre 0.3.14の`RenderImage::new()`はatomic ID採番と所有Frameの保持だけを行い、Window/Appには依存しない。WorkerからUI Entity、L1/L2/SPAD状態、GPU APIを変更しない。
+Viewer静止画の`render_image_shared_cancellable()`は、L2 hit、新規decode結果、Future、SPAD本移動後の共通生成Workerから呼ぶ。Worker入力はBGRA8 `Arc<Vec<FrameData>>`、`max_texture_side`、取消フラグであり、GPUI `RenderImage`生成はCPUのみで行う。gpui-pre 0.3.15の`RenderImage::new()`はatomic ID採番と所有Frameの保持だけを行い、Window/Appには依存しない。WorkerからUI Entity、L1/L2/SPAD状態、GPU APIを変更しない。
 
 入力Arcと各`Bgra8Pixels`が唯一所有なら既存規則どおり画素Vecを`image::Frame`へmoveする。共有時はBGRA8を出力bufferへ一度copyし、最大8 MiB chunkの境界でVisible優先cancelを確認する。チャネル順、delay、寸法検証、予約計算は従来どおり。Visible完了時は出力Arcを`PendingVisibleDisplay`へ渡し、該当request予約を解除する。holdは最大2静止page、各`4 × S²` / 合計`8 × S²` bytes以下で同一画像IDを一度数える。両側確定後のsnapshotがArcを所有し、キャッシュ登録・退避と独立して保持する。refreshでは適合する同じArcを使用する。失敗・取消時はrequestと不要なholdを終結させる。Animationの`render_image_borrowed()`は従来のUI側経路を維持する。
 

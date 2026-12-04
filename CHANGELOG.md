@@ -2,6 +2,13 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.2] - 2026-12-04
+
+### Changed
+
+- Updated GPUI Kit to 0.12.0.
+- Optimized internal processing.
+
 ## [0.6.1] - 2026-12-01
 
 ### Changed

@@ -148,6 +148,10 @@ impl AddedHistoryStore {
         !self.pending_operations.is_empty()
     }
 
+    pub(crate) fn discard_pending_save(&mut self) {
+        self.pending_operations.clear();
+    }
+
     pub(crate) fn has_external_change(&self) -> bool {
         match file_stamp(&self.path) {
             Ok(stamp) => stamp != self.stamp,

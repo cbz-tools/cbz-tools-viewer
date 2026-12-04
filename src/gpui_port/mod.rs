@@ -20,3 +20,4 @@ pub(crate) mod theme;
 pub(crate) fn configure_source_theme(cx: &mut gpui_kit::App) {
     theme::initialize(cx);
 }
+pub(crate) mod book_access;

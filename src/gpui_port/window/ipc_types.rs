@@ -20,15 +20,13 @@ pub(super) enum PendingViewerRequest {
         generation: u64,
     },
     Navigation {
-        source: PathBuf,
-        source_generation: u64,
         navigation_generation: u64,
         forward: bool,
-        open_attempt_id: u64,
     },
     DeleteDialogProbe {
         source: PathBuf,
         generation: u64,
+        revision: crate::domain::page_map::SourceRevision,
     },
     DeleteBook {
         source: PathBuf,

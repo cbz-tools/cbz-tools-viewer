@@ -22,9 +22,10 @@ use crate::{
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::{Disableable, InteractiveElementExt as _};
 use gpui_kit::component::{
-    FocusableExt as _, Icon,
+    FocusableExt as _, Icon, WindowExt as _,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
+    dialog::DialogEntrance,
     input::{Input, InputEvent, InputState, NumberInput},
     menu::{DropdownMenu, PopupMenuItem},
     scroll::{Scrollbar, ScrollbarMode},
@@ -36,7 +37,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowOptions, application, div, point, px, rgba, size,
 };
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    rc::Rc,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 #[path = "settings_window/tabs.rs"]
 mod tabs;
@@ -224,16 +228,8 @@ pub struct SettingsWindow {
     status: String,
     recovery_available: bool,
     cache_size_mb: f32,
-    clear_cache_dialog_open: bool,
-    clear_cache_error_open: bool,
-    clear_cache_choice: bool,
-    clear_cache_focus_scope: FocusHandle,
-    clear_cache_confirm_focus: FocusHandle,
-    clear_cache_cancel_focus: FocusHandle,
-    clear_cache_close_focus: FocusHandle,
-    clear_cache_return_focus: Option<FocusHandle>,
-    clear_cache_error_focus: FocusHandle,
-    clear_cache_error_action_focus: FocusHandle,
+    cache_dialog: Option<Rc<()>>,
+    clear_cache_button_focus: FocusHandle,
     modal_position: Option<(f32, f32)>,
     drag_origin: Option<(f32, f32, f32, f32)>,
     library_number_drag_origin: Option<(Setting, f32, u16)>,
@@ -548,16 +544,8 @@ impl SettingsWindow {
             status: String::new(),
             recovery_available: false,
             cache_size_mb: -1.0,
-            clear_cache_dialog_open: false,
-            clear_cache_error_open: false,
-            clear_cache_choice: true,
-            clear_cache_focus_scope: cx.focus_handle(),
-            clear_cache_confirm_focus: cx.focus_handle(),
-            clear_cache_cancel_focus: cx.focus_handle(),
-            clear_cache_close_focus: cx.focus_handle(),
-            clear_cache_return_focus: None,
-            clear_cache_error_focus: cx.focus_handle(),
-            clear_cache_error_action_focus: cx.focus_handle(),
+            cache_dialog: None,
+            clear_cache_button_focus: cx.focus_handle(),
             modal_position: None,
             drag_origin: None,
             library_number_drag_origin: None,
@@ -703,6 +691,9 @@ impl SettingsWindow {
             window.on_window_should_close(cx, move |window, cx| {
                 let should_close = weak
                     .update(cx, |this, cx| {
+                        if this.cache_dialog.is_some() || window.has_active_dialog(cx) {
+                            return false;
+                        }
                         this.save_editors(cx);
                         this.save(cx)
                     })
@@ -1118,38 +1109,54 @@ impl SettingsWindow {
         }
     }
 
+    fn library_action_pending(&self, cx: &App) -> bool {
+        self.library
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|library| library.read(cx).confirmation_blocks_library_input())
+    }
+
+    fn is_current_panel(&self, cx: &Context<Self>) -> bool {
+        self.library.as_ref().is_none_or(|library| {
+            library.upgrade().is_some_and(|library| {
+                library.read(cx).settings_panel.as_ref() == Some(&cx.entity())
+            })
+        })
+    }
+
+    fn owns_cache_dialog(&self, dialog: &Rc<()>, cx: &Context<Self>) -> bool {
+        self.cache_dialog
+            .as_ref()
+            .is_some_and(|active| Rc::ptr_eq(active, dialog))
+            && self.is_current_panel(cx)
+    }
+
     fn request_clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_cache_dialog_open = true;
-        self.clear_cache_choice = true;
-        self.clear_cache_return_focus = window.focused(cx);
-        window.focus(&self.clear_cache_confirm_focus, cx);
-        cx.notify();
-    }
-
-    fn close_clear_cache_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_cache_dialog_open = false;
-        self.restore_clear_cache_focus(window, cx);
-        cx.notify();
-    }
-
-    fn dismiss_clear_cache_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_cache_error_open = false;
-        self.restore_clear_cache_focus(window, cx);
-        cx.notify();
-    }
-
-    fn restore_clear_cache_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.clear_cache_return_focus.take() {
-            window.focus(&focus, cx);
+        if self.cache_dialog.is_some()
+            || window.has_active_dialog(cx)
+            || self.library_action_pending(cx)
+            || !self.is_current_panel(cx)
+        {
+            return;
         }
+        self.drag_origin = None;
+        self.library_number_drag_origin = None;
+        cx.stop_active_drag(window);
+        window.focus(&self.clear_cache_button_focus, cx);
+        self.open_cache_dialog(false, window, cx);
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cache_dialog.is_some()
+            || window.has_active_dialog(cx)
+            || self.library_action_pending(cx)
+        {
+            return;
+        }
         self.save_editors(cx);
         if !self.save(cx) {
             return;
         }
-        self.clear_cache_dialog_open = false;
         if let Some(library) = self.library.clone() {
             let return_focus = self.settings_return_focus.take();
             let _ = library.update(cx, |this, cx| {
@@ -1164,34 +1171,18 @@ impl SettingsWindow {
         }
     }
 
-    fn perform_clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_cache_dialog_open = false;
-        if let Some(library) = self.library.clone() {
-            match library.update(cx, |this, cx| this.clear_caches(cx)) {
-                Ok(Ok(cleared)) => {
-                    if cleared {
-                        self.cache_size_mb = 0.0;
-                    }
-                }
-                Ok(Err(())) => self.clear_cache_error_open = true,
-                Err(_) => {
-                    self.clear_cache_error_open = true;
-                }
-            }
+    fn perform_clear_cache(&mut self, cx: &mut Context<Self>) -> Result<(), ()> {
+        let cleared = if let Some(library) = self.library.clone() {
+            library
+                .update(cx, |this, cx| this.clear_caches(cx))
+                .map_err(|_| ())??
         } else {
-            match crate::infra::cache::clear_all_disk_caches() {
-                Ok(cleared) => {
-                    if cleared {
-                        self.cache_size_mb = 0.0;
-                    }
-                }
-                Err(()) => self.clear_cache_error_open = true,
-            }
+            crate::infra::cache::clear_all_disk_caches()?
+        };
+        if cleared {
+            self.cache_size_mb = 0.0;
         }
-        if !self.clear_cache_error_open {
-            self.restore_clear_cache_focus(window, cx);
-        }
-        cx.notify();
+        Ok(())
     }
 
     fn change(&mut self, setting: Setting, cx: &mut Context<Self>) {

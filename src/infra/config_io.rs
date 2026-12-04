@@ -7,19 +7,29 @@ use std::{
 
 /// Lock a stable companion file for a configuration read-modify-write.
 pub fn lock_for_update(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = open_update_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub fn try_lock_for_update(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = open_update_lock(path)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn open_update_lock(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut name = path.as_os_str().to_os_string();
     name.push(".lock");
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(name)?;
-    file.lock()?;
-    Ok(file)
+        .open(name)
 }
 
 /// 設定ファイルを同一ディレクトリの一時ファイル経由で置換する。

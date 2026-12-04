@@ -66,11 +66,23 @@ pub(crate) fn viewer_book_state_with_settings(
     } else {
         ViewerFavoriteState::Off
     };
-    let settings_path = crate::domain::archive_settings::book_settings_path(path);
-    let file_settings = settings.get(settings_path.as_path());
+    viewer_book_state_from_file_settings(
+        favorite_state,
+        resume_from_last_reading_position,
+        explicit_start_page,
+        &settings.get(crate::domain::archive_settings::book_settings_path(path).as_path()),
+    )
+}
+
+pub(crate) fn viewer_book_state_from_file_settings(
+    favorite_state: ViewerFavoriteState,
+    resume_from_last_reading_position: bool,
+    explicit_start_page: Option<usize>,
+    file_settings: &FileSettings,
+) -> ViewerBookState {
     let start_page = viewer_start_page_from_settings(
         resume_from_last_reading_position,
-        &file_settings,
+        file_settings,
         explicit_start_page,
     );
     ViewerBookState {
@@ -307,6 +319,20 @@ pub struct IpcConnection {
 }
 
 impl IpcConnection {
+    #[cfg(windows)]
+    pub(crate) fn client_process_id(&self) -> std::io::Result<u32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+
+        let mut pid = 0;
+        // The server-side pipe handle stays live and pid is writable.
+        if unsafe { GetNamedPipeClientProcessId(self.writer.as_raw_handle(), &mut pid) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(pid)
+        }
+    }
+
     fn from_file(file: std::fs::File) -> anyhow::Result<Self> {
         let writer = file
             .try_clone()

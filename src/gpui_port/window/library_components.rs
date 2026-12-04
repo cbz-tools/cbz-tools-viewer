@@ -461,31 +461,62 @@ pub(super) struct CardMenuItem {
     pub(super) disabled: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LibraryActionKind {
+    Folder,
+    FolderBook,
+    Archive,
+    Image,
+    Video,
+}
+
+impl LibraryActionKind {
+    pub(super) fn is_directory(self) -> bool {
+        matches!(self, Self::Folder | Self::FolderBook)
+    }
+
+    pub(super) fn from_entry(entry: &LibraryEntry) -> (Self, &BookId, Option<SystemTime>) {
+        match entry {
+            LibraryEntry::Folder(meta) => (Self::Folder, &meta.id, meta.revision_modified),
+            LibraryEntry::FolderBook(meta) => (Self::FolderBook, &meta.id, meta.revision_modified),
+            LibraryEntry::Archive(meta) => (Self::Archive, &meta.id, Some(meta.modified)),
+            LibraryEntry::ImageFile(meta) => (Self::Image, &meta.id, Some(meta.modified)),
+            LibraryEntry::VideoFile(meta) => (Self::Video, &meta.id, Some(meta.modified)),
+        }
+    }
+}
+
+pub(super) struct LibraryActionTarget {
+    pub(super) id: BookId,
+    pub(super) path: PathBuf,
+    pub(super) title: String,
+    pub(super) kind: LibraryActionKind,
+    pub(super) size: u64,
+    pub(super) modified: SystemTime,
+    pub(super) identity: LibraryPathIdentity,
+}
+
+impl LibraryActionTarget {
+    pub(super) fn verify_source(&self) -> anyhow::Result<()> {
+        let (identity, metadata) = library_path_identity(&self.path, self.kind.is_directory())?;
+        let size = if self.kind.is_directory() {
+            0
+        } else {
+            metadata.len()
+        };
+        anyhow::ensure!(
+            identity == self.identity && size == self.size && metadata.modified()? == self.modified,
+            "the source was replaced or modified"
+        );
+        Ok(())
+    }
+}
+
 pub(super) enum LibraryConfirmation {
-    Delete(Vec<usize>),
-    ResetBookSettings(Vec<usize>),
-    UnregisterDirectory(PathBuf),
+    Delete(Vec<LibraryActionTarget>),
+    ResetBookSettings(Vec<LibraryActionTarget>),
+    UnregisterDirectory(String),
     AddedHistorySaveFailed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LibraryConfirmationChoice {
-    Confirm,
-    Cancel,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ViewerDeleteChoice {
-    DeleteAndClose,
-    DeleteAndNext,
-    Cancel,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PageRangeDeleteChoice {
-    Confirm,
-    Cancel,
 }
 
 #[derive(Clone)]
@@ -514,7 +545,7 @@ impl LibraryTabs {
 }
 
 impl Render for LibraryTabs {
-    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_index = match self.input.selected {
             LeftPaneTab::Library => 0,
             LeftPaneTab::Filter => 1,
@@ -555,55 +586,28 @@ impl Render for LibraryTabs {
                     .flex_1()
                     .label(tr(self.input.language, TextKey::HistoryTab)),
             );
-        let tab_index_for_paint = tab_index;
-        let tab_outline = gpui_kit::canvas(
-            |bounds, _, _| bounds,
-            move |bounds, _, window, cx| {
-                let tab_width = bounds.size.width / 3.;
-                let selected = Bounds {
-                    origin: point(
-                        bounds.origin.x + tab_width * tab_index_for_paint as f32,
-                        bounds.origin.y,
-                    ),
-                    size: size(tab_width, bounds.size.height),
-                };
-                let accent =
-                    crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Accent);
-                let top = Bounds {
-                    origin: selected.origin,
-                    size: size(selected.size.width, px(1.)),
-                };
-                let bottom = Bounds {
-                    origin: point(
-                        selected.origin.x,
-                        selected.origin.y + selected.size.height - px(1.),
-                    ),
-                    size: size(selected.size.width, px(1.)),
-                };
-                let left = Bounds {
-                    origin: selected.origin,
-                    size: size(px(1.), selected.size.height),
-                };
-                let right = Bounds {
-                    origin: point(
-                        selected.origin.x + selected.size.width - px(1.),
-                        selected.origin.y,
-                    ),
-                    size: size(px(1.), selected.size.height),
-                };
-                for border in [top, bottom, left, right] {
-                    window.paint_quad(fill(border, accent));
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
+        let accent = crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Accent);
+        // Match the Public selection frame without custom painting or input handling.
+        let selection_frame = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .children((0..3).map(|index| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(index == tab_index, |slot| {
+                        slot.relative()
+                            .child(div().absolute().inset_0().border_1().border_color(accent))
+                    })
+            }));
         div()
             .w_full()
             .h(px(24.))
             .relative()
             .child(tab_buttons)
-            .child(tab_outline)
+            .child(selection_frame)
     }
 }
 

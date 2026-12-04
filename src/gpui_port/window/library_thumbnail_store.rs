@@ -413,6 +413,10 @@ impl LibraryThumbnailStore {
         self.stale_display_task_keys.insert(id, key);
     }
 
+    pub(super) fn clear_display_request_stale(&mut self, id: &BookId) {
+        self.stale_display_task_keys.remove(id);
+    }
+
     pub(super) fn mark_display_request_loading(
         &mut self,
         id: &BookId,
@@ -422,7 +426,7 @@ impl LibraryThumbnailStore {
             self.clear_loading(id);
             return false;
         }
-        self.stale_display_task_keys.remove(id);
+        self.clear_display_request_stale(id);
         self.mark_loading(id);
         true
     }

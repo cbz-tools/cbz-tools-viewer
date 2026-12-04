@@ -152,6 +152,9 @@ impl LibraryWindow {
                     path,
                     expected_size,
                     expected_modified,
+                    task_generation,
+                    book_artifact_generation,
+                    thumbnail_generation,
                     source_revision_matches,
                     ..
                 } => {
@@ -159,14 +162,23 @@ impl LibraryWindow {
                         .as_ref()
                         .is_some_and(|request_key| self.is_current_display_request(request_key));
                     if demand_is_current {
-                        let source_is_current = source_revision_matches
-                            && self.source_matches_revision(
-                                &book_id,
-                                path.as_ref(),
-                                expected_size,
-                                expected_modified,
-                            );
-                        if !source_is_current {
+                        let generations_are_current = self.thumb_worker.current_generation()
+                            == task_generation
+                            && self
+                                .thumb_worker
+                                .is_book_artifact_current(&book_id, book_artifact_generation)
+                            && self
+                                .thumb_worker
+                                .is_thumbnail_current(&book_id, thumbnail_generation);
+                        if generations_are_current
+                            && (!source_revision_matches
+                                || !self.source_matches_revision(
+                                    &book_id,
+                                    path.as_ref(),
+                                    expected_size,
+                                    expected_modified,
+                                ))
+                        {
                             self.thumbnail_store.clear_loading(&book_id);
                             if let Some(request_key) = display_result_key.as_ref() {
                                 self.thumbnail_store.mark_display_request_stale(

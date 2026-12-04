@@ -190,6 +190,12 @@ impl SessionState {
 
     /// ファイルへ保存する
     pub fn save(&self) {
+        if let Err(error) = self.try_save() {
+            tracing::warn!(path = %Self::file_path().display(), %error, "failed to save session state");
+        }
+    }
+
+    fn try_save(&self) -> anyhow::Result<()> {
         #[derive(serde::Serialize)]
         struct SessionFile<'a> {
             schema_version: u16,
@@ -197,16 +203,32 @@ impl SessionState {
             state: &'a SessionState,
         }
 
-        let Ok(json) = serde_json::to_string_pretty(&SessionFile {
+        let json = serde_json::to_string_pretty(&SessionFile {
             schema_version: Self::SCHEMA_VERSION,
             state: self,
-        }) else {
-            return;
-        };
-        let path = Self::file_path();
-        if let Err(error) = crate::infra::config_io::atomic_write(&path, json.as_bytes()) {
-            tracing::warn!(path = %path.display(), %error, "failed to save session state");
-        }
+        })?;
+        crate::infra::config_io::atomic_write(&Self::file_path(), json.as_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_directory_registration(registration: &str) -> anyhow::Result<Vec<String>> {
+        let _lock = crate::infra::config_io::lock_for_update(&Self::file_path())?;
+        let mut latest = Self::load();
+        let mut matches = latest
+            .favorite_dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| *path == registration);
+        let index = matches.next().map(|(index, _)| index).ok_or_else(|| {
+            anyhow::anyhow!("Directory registration is missing from the saved session")
+        })?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "Directory registration is ambiguous"
+        );
+        latest.favorite_dirs.remove(index);
+        latest.try_save()?;
+        Ok(latest.favorite_dirs)
     }
 
     /// Save Library-owned session fields without overwriting state written by

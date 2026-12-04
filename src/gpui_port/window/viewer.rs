@@ -1,4 +1,5 @@
 //! Viewer window state, input handling, and rendering.
+use super::super::ipc_bridge::ViewerIpcWrite;
 #[cfg(debug_assertions)]
 use super::super::viewer_model::L2CacheDebugSnapshot;
 use super::super::viewer_model::apply_reading_direction_order;
@@ -30,7 +31,7 @@ use crate::domain::viewer_policy::working_set::RenderSignature;
 use canvas::{
     BoundaryPreviewSnapshot, ViewerCanvas, ViewerCanvasInput, ViewerCanvasPage, ViewerCanvasWarmup,
 };
-use dialogs::{ViewerDialogs, ViewerDialogsInput};
+use dialogs::{ViewerDeleteDialog, ViewerDeleteKind};
 use gpui_kit::component::notification::Notification;
 use header::{ViewerHeader, ViewerHeaderInput};
 use help::{ViewerHelp, ViewerHelpInput};
@@ -82,10 +83,9 @@ struct ViewerShortcut {
 }
 
 #[derive(Clone)]
-struct BookNavigationResponse {
+struct BookNavigationTarget {
     request_id: u64,
-    open_attempt_id: u64,
-    source_generation: u64,
+    revision: u64,
     navigation_generation: u64,
     path: PathBuf,
     book_state: ViewerBookState,
@@ -94,17 +94,11 @@ struct BookNavigationResponse {
 #[derive(Clone)]
 struct NavigationOpenContext {
     request_id: u64,
-    target_request_id: u64,
-    open_attempt_id: u64,
-    direction: &'static str,
-    source_generation: u64,
-    navigation_generation: u64,
-    path: PathBuf,
-    book_state: ViewerBookState,
-    is_resync: bool,
+    target: BookNavigationTarget,
 }
 
 struct ViewerOpenAttempt {
+    rebuilt_output: Option<PathBuf>,
     open_attempt_id: u64,
     navigation_context: Option<NavigationOpenContext>,
     opened_path: PathBuf,
@@ -155,12 +149,10 @@ pub(super) fn init_keybindings(cx: &mut App) {
         binding("m", ViewerShortcutKind::MarkDeleteRange),
         binding("delete", ViewerShortcutKind::DeletePageOrBook),
         binding("enter", ViewerShortcutKind::EnterBoundaryPreview),
-        binding("escape", ViewerShortcutKind::Escape),
         binding("f11", ViewerShortcutKind::ToggleFullscreen),
     ]);
 }
 
-type PendingPageDelete = (PathBuf, BookId, Option<Vec<String>>);
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) struct L1FrameRevision {
     pub(super) open_generation: u64,
@@ -476,11 +468,15 @@ impl Render for ViewerCacheOverlay {
                     }
                 });
                 let moving = overlay.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if !phase.capture() {
                         return;
                     }
                     let _ = moving.update(cx, |this, cx| {
+                        if window.has_active_dialog(cx) {
+                            this.drag_offset = None;
+                            return;
+                        }
                         if let Some((dx, dy)) = this.drag_offset {
                             if !event.dragging() {
                                 this.drag_offset = None;
@@ -499,12 +495,12 @@ impl Render for ViewerCacheOverlay {
                         }
                     });
                 });
-                window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, window, cx| {
                     if !phase.capture() || event.button != MouseButton::Left {
                         return;
                     }
                     let _ = overlay.update(cx, |this, cx| {
-                        if this.drag_offset.take().is_some() {
+                        if this.drag_offset.take().is_some() && !window.has_active_dialog(cx) {
                             cx.stop_propagation();
                         }
                     });
@@ -659,6 +655,7 @@ pub(super) struct ViewerWindow {
     last_window_maximized: Option<bool>,
     open_error: Option<String>,
     error_notification_task: Option<gpui_kit::Task<()>>,
+    book_deleted_notification_task: Option<gpui_kit::Task<()>>,
     #[cfg(debug_assertions)]
     cache_overlay: Option<Entity<ViewerCacheOverlay>>,
     #[cfg(debug_assertions)]
@@ -666,7 +663,6 @@ pub(super) struct ViewerWindow {
     gpu_warmup_reconcile_scheduled: bool,
     gpu_warmup_reconcile_completed: Option<GpuWarmupDemandKey>,
     focus: FocusHandle,
-    dialogs: Entity<ViewerDialogs>,
     canvas: Entity<ViewerCanvas>,
     canvas_retained_image_ids: HashSet<usize>,
     help_visible: bool,
@@ -693,29 +689,24 @@ pub(super) struct ViewerWindow {
     retained_book_display: Option<ViewerDisplaySnapshot>,
     delete_start: Option<u32>,
     delete_end: Option<u32>,
-    delete_book_dialog_open: bool,
-    delete_book_dialog_pending: bool,
-    delete_book_choice: ViewerDeleteChoice,
-    page_range_dialog_open: bool,
-    page_range_delete_choice: PageRangeDeleteChoice,
-    page_range_rebuild_in_flight: bool,
-    page_range_retry_budget: u8,
-    page_range_delete_error: Option<String>,
-    pending_page_delete: Option<PendingPageDelete>,
+    delete_dialog: Option<ViewerDeleteDialog>,
+    unconfirmed_book_deletes: HashSet<String>,
     pending_placeholder_target: Option<u32>,
     pending_placeholder_after: Option<Instant>,
     pending_placeholder_visible: bool,
     wheel_last_at: Option<Instant>,
     wheel_accum: f32,
-    ipc_tx: Option<mpsc::Sender<ViewerToLibrary>>,
+    ipc_tx: Option<mpsc::Sender<ViewerIpcWrite>>,
     ipc_connected: bool,
     ipc_request_id: u64,
     close_after_reading_session: Option<u64>,
+    closing_after_book_delete: bool,
     pending_requests: HashMap<u64, PendingViewerRequest>,
     latest_navigation_request: Option<u64>,
     navigation_generation: u64,
-    last_navigation_response: Option<BookNavigationResponse>,
-    book_navigation_open_in_flight: Option<(u64, u64)>,
+    last_resolved_navigation_target: Option<BookNavigationTarget>,
+    book_navigation_open_in_flight: Option<BookNavigationTarget>,
+    landed_navigation_request: u64,
     pending_delete_spad_targets: Option<DeleteAndNextSpadTargets>,
     favorite_state: ViewerFavoriteState,
     favorite_state_path: Option<PathBuf>,
@@ -957,7 +948,7 @@ impl ViewerWindow {
             &progress_row,
             |this, _, event: &ViewerProgressRowEvent, cx| match event {
                 ViewerProgressRowEvent::DraggingChanged(dragging) => {
-                    if this.progress_dragging != *dragging {
+                    if this.delete_dialog.is_none() && this.progress_dragging != *dragging {
                         this.progress_dragging = *dragging;
                         cx.notify();
                     }
@@ -970,30 +961,6 @@ impl ViewerWindow {
                 }
             },
         );
-        let initial_dialog_height = (window.viewport_size().height / px(1.) - 16.).max(0.);
-        let initial_dialogs_input = ViewerDialogsInput {
-            delete_name: path
-                .file_stem()
-                .or_else(|| path.file_name())
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            delete_viewport_height: initial_dialog_height,
-            delete_content_max_height: (initial_dialog_height - 160.).max(0.),
-            language: app.ui_language,
-            delete_book_dialog_open: false,
-            delete_book_choice: ViewerDeleteChoice::DeleteAndNext,
-            page_range_dialog_open: false,
-            page_range_delete_choice: PageRangeDeleteChoice::Confirm,
-            delete_start: None,
-            delete_end: None,
-            page_range_rebuild_in_flight: false,
-            page_range_confirm_enabled: true,
-            page_range_delete_error: None,
-        };
-        let viewer_weak = cx.entity().downgrade();
-        let dialogs =
-            cx.new(|cx| ViewerDialogs::new(viewer_weak.clone(), initial_dialogs_input, cx));
         let initial_header_input = ViewerHeaderInput {
             book_title: path
                 .file_name()
@@ -1002,6 +969,7 @@ impl ViewerWindow {
                 .into_owned(),
             page_title: None,
         };
+        let viewer_weak = cx.weak_entity();
         let header = cx.new(|_| ViewerHeader::new(viewer_weak.clone(), initial_header_input));
         let initial_toolbar_input = ViewerToolbarInput {
             language: app.ui_language,
@@ -1094,6 +1062,7 @@ impl ViewerWindow {
             last_window_maximized: None,
             open_error: None,
             error_notification_task: None,
+            book_deleted_notification_task: None,
             #[cfg(debug_assertions)]
             cache_overlay: None,
             #[cfg(debug_assertions)]
@@ -1101,7 +1070,6 @@ impl ViewerWindow {
             gpu_warmup_reconcile_scheduled: false,
             gpu_warmup_reconcile_completed: None,
             focus: cx.focus_handle(),
-            dialogs,
             canvas,
             canvas_retained_image_ids: HashSet::new(),
             help_visible: false,
@@ -1128,15 +1096,8 @@ impl ViewerWindow {
             retained_book_display: None,
             delete_start: None,
             delete_end: None,
-            delete_book_dialog_open: false,
-            delete_book_dialog_pending: false,
-            delete_book_choice: ViewerDeleteChoice::DeleteAndNext,
-            page_range_dialog_open: false,
-            page_range_delete_choice: PageRangeDeleteChoice::Confirm,
-            page_range_rebuild_in_flight: false,
-            page_range_retry_budget: 0,
-            page_range_delete_error: None,
-            pending_page_delete: None,
+            delete_dialog: None,
+            unconfirmed_book_deletes: HashSet::new(),
             pending_placeholder_target: None,
             pending_placeholder_after: None,
             pending_placeholder_visible: false,
@@ -1146,11 +1107,13 @@ impl ViewerWindow {
             ipc_connected: false,
             ipc_request_id: 0,
             close_after_reading_session: None,
+            closing_after_book_delete: false,
             pending_requests: HashMap::new(),
             latest_navigation_request: None,
             navigation_generation: 0,
-            last_navigation_response: None,
+            last_resolved_navigation_target: None,
             book_navigation_open_in_flight: None,
+            landed_navigation_request: 0,
             pending_delete_spad_targets: None,
             favorite_state: ViewerFavoriteState::Unknown,
             favorite_state_path: Some(path.clone()),
@@ -1241,8 +1204,6 @@ impl ViewerWindow {
                     this.toolbar
                         .update(cx, |toolbar, cx| toolbar.invalidate_theme(cx));
                     this.help.update(cx, |help, cx| help.invalidate_theme(cx));
-                    this.dialogs
-                        .update(cx, |dialogs, cx| dialogs.invalidate_theme(cx));
                     cx.notify();
                 },
             ));
@@ -1335,7 +1296,7 @@ impl ViewerWindow {
 
     fn clear_book_navigation(&mut self) {
         self.latest_navigation_request = None;
-        self.last_navigation_response = None;
+        self.last_resolved_navigation_target = None;
         self.pending_requests
             .retain(|_, request| !matches!(request, PendingViewerRequest::Navigation { .. }));
     }
@@ -1347,9 +1308,9 @@ impl ViewerWindow {
     }
 
     fn open_navigation_target(&mut self, context: NavigationOpenContext, cx: &mut Context<Self>) {
-        let path = context.path.clone();
-        let start_page = context.book_state.start_page.map(|page| page as u32);
-        self.open_with_navigation_context(path, start_page, false, Some(context), cx);
+        let path = context.target.path.clone();
+        let start_page = context.target.book_state.start_page.map(|page| page as u32);
+        self.open_with_navigation_context(path, start_page, false, Some(context), None, cx);
     }
 
     fn open_with_options(
@@ -1360,7 +1321,7 @@ impl ViewerWindow {
         cx: &mut Context<Self>,
     ) {
         self.begin_explicit_book_change();
-        self.open_with_navigation_context(path, start_page, map_make_skip, None, cx);
+        self.open_with_navigation_context(path, start_page, map_make_skip, None, None, cx);
     }
 
     fn open_with_navigation_context(
@@ -1369,11 +1330,10 @@ impl ViewerWindow {
         start_page: Option<u32>,
         map_make_skip: bool,
         navigation_context: Option<NavigationOpenContext>,
+        rebuilt_output: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
         self.reload_app_settings_if_changed();
-        let _ = self.settings.reload_if_changed();
-        let book_settings = self.settings.get(&path);
         let settings = self.app_settings.clone();
         let resources = self.resources.clone();
         let performance_settings =
@@ -1459,19 +1419,17 @@ impl ViewerWindow {
         } else {
             self.document = None;
         }
-        let open_attempt_id = navigation_context
-            .as_ref()
-            .map(|context| context.open_attempt_id)
-            .unwrap_or_else(|| self.reserve_open_attempt_id());
+        let open_attempt_id = self.reserve_open_attempt_id();
         self.open_attempt_id = open_attempt_id;
-        if let Some(context) = navigation_context.as_ref() {
-            self.book_navigation_open_in_flight = Some((context.request_id, open_attempt_id));
-        }
+        self.book_navigation_open_in_flight = navigation_context
+            .as_ref()
+            .map(|context| context.target.clone());
         let opened_path = path.clone();
         self.clear_boundary_preview();
         self.open_error = None;
         self.clear_error_feedback(cx);
         let completion_context = ViewerOpenAttempt {
+            rebuilt_output,
             open_attempt_id,
             navigation_context: navigation_context.clone(),
             opened_path: opened_path.clone(),
@@ -1479,11 +1437,37 @@ impl ViewerWindow {
             pending_delete_spad_targets,
         };
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let access_path = path.clone();
+            let access = cx
+                .background_spawn(async move {
+                    crate::gpui_port::book_access::OpenBook::acquire(&access_path)
+                })
+                .await;
+            let open_book = match access {
+                Ok(open_book) => open_book,
+                Err(error) => {
+                    let message = error.feedback(settings.ui_language, &path);
+                    let _ = weak.update(cx, |this, cx| {
+                        Self::complete_open_attempt(this, Err(message), completion_context, cx);
+                    });
+                    return;
+                }
+            };
+            let Ok(Some(book_settings)) = weak.update(cx, |this, _| {
+                if !this.is_current_open_attempt(&completion_context) {
+                    return None;
+                }
+                let _ = this.settings.reload_if_changed();
+                Some(this.settings.get(&path))
+            }) else {
+                return;
+            };
             let result = cx
                 .background_spawn(async move {
                     {
                         ViewerDocument::open(
                             path,
+                            open_book,
                             book_settings,
                             ViewerDocumentOpenOptions {
                                 direction_default: settings.reading_direction,
@@ -1525,38 +1509,50 @@ impl ViewerWindow {
         .detach();
     }
 
+    fn is_current_open_attempt(&self, attempt: &ViewerOpenAttempt) -> bool {
+        self.open_attempt_id == attempt.open_attempt_id
+            && attempt.navigation_context.as_ref().is_none_or(|context| {
+                context.target.navigation_generation == self.navigation_generation
+            })
+    }
+
     fn complete_open_attempt(
         this: &mut Self,
         result: std::result::Result<ViewerDocument, String>,
         attempt: ViewerOpenAttempt,
         cx: &mut Context<Self>,
     ) {
-        let open_attempt_id = attempt.open_attempt_id;
         let navigation_request_id = attempt
             .navigation_context
             .as_ref()
             .map(|context| context.request_id);
-        if this.open_attempt_id != open_attempt_id {
+        if !this.is_current_open_attempt(&attempt) {
             return;
         }
-        if attempt
-            .navigation_context
-            .as_ref()
-            .is_some_and(|context| context.navigation_generation != this.navigation_generation)
-        {
-            return;
-        }
+        this.book_navigation_open_in_flight = None;
         match result {
             Ok(document) => Self::install_opened_document(this, document, attempt, cx),
-            Err(error) => Self::restore_after_open_failure(this, error, cx),
+            Err(error) => {
+                let error = if let Some(output) = attempt.rebuilt_output {
+                    format!(
+                        "Archive updated: {}\nCould not open {}.\n{error}",
+                        output.display(),
+                        attempt.opened_path.display()
+                    )
+                } else {
+                    error
+                };
+                if navigation_request_id.is_some() {
+                    this.restore_after_navigation_open(Some(error), cx);
+                } else {
+                    Self::restore_after_open_failure(this, Some(error), cx);
+                }
+            }
         }
-        if let Some(request_id) = navigation_request_id {
-            if this.book_navigation_open_in_flight == Some((request_id, open_attempt_id)) {
-                this.book_navigation_open_in_flight = None;
-            }
-            if this.latest_navigation_request == Some(request_id) {
-                this.latest_navigation_request = None;
-            }
+        if let Some(request_id) = navigation_request_id
+            && this.latest_navigation_request == Some(request_id)
+        {
+            this.latest_navigation_request = None;
         }
         cx.notify();
     }
@@ -1572,6 +1568,7 @@ impl ViewerWindow {
             opened_path,
             preload,
             pending_delete_spad_targets,
+            ..
         } = attempt;
         document.set_max_texture_side(this.max_texture_side);
         let had_previous_document = this.pending_open_previous_document.is_some();
@@ -1590,13 +1587,7 @@ impl ViewerWindow {
         this.pending_open_previous_source = None;
         this.delete_start = None;
         this.delete_end = None;
-        this.delete_book_dialog_open = false;
-        this.page_range_dialog_open = false;
-        this.page_range_delete_choice = PageRangeDeleteChoice::Confirm;
-        this.page_range_rebuild_in_flight = false;
-        this.page_range_retry_budget = 0;
-        this.page_range_delete_error = None;
-        this.pending_page_delete = None;
+        this.dismiss_delete_dialog(cx);
         this.pending_placeholder_target = None;
         this.pending_placeholder_after = None;
         this.pending_placeholder_visible = false;
@@ -1617,6 +1608,11 @@ impl ViewerWindow {
         this.l1_frames.gpu_warmup_conversion_input = None;
         this.adjacent_prev_path = None;
         this.adjacent_next_path = None;
+        // Only a successful open revalidates a book after an unconfirmed delete.
+        this.unconfirmed_book_deletes
+            .remove(&crate::util::path_eq::normalize_path_for_selection(
+                &opened_path,
+            ));
         this.source = opened_path.clone();
         this.animation_tick_due = None;
         let initial_book_state = this.initial_book_state.take();
@@ -1672,9 +1668,17 @@ impl ViewerWindow {
         this.reconcile_display_state(cx);
         this.listen_results(session_id, wake_rx, cx);
         if let Some(context) = navigation_context.as_ref() {
+            this.landed_navigation_request = context.request_id;
+            if this
+                .last_resolved_navigation_target
+                .as_ref()
+                .is_some_and(|response| response.request_id <= context.request_id)
+            {
+                this.last_resolved_navigation_target = None;
+            }
             let _ = this.send_ipc(ViewerToLibrary::BookNavigationLanded {
                 request_id: context.request_id,
-                target_request_id: context.target_request_id,
+                target_request_id: context.target.request_id,
                 open_attempt_id,
                 generation: this.open_generation,
                 path: opened_path.clone(),
@@ -1705,7 +1709,15 @@ impl ViewerWindow {
         }
     }
 
-    fn restore_after_open_failure(this: &mut Self, error: String, cx: &mut Context<Self>) {
+    fn restore_after_navigation_open(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.begin_explicit_book_change();
+        Self::restore_after_open_failure(self, error, cx);
+        if let Some(document) = self.document.as_mut() {
+            document.resume_reading_session_after_navigation();
+        }
+    }
+
+    fn restore_after_open_failure(this: &mut Self, error: Option<String>, cx: &mut Context<Self>) {
         this.source = this
             .pending_open_previous_source
             .take()
@@ -1731,8 +1743,8 @@ impl ViewerWindow {
             this.schedule_gpu_warmup_reconcile(cx);
         }
         if this.document.is_none() {
-            this.open_error = Some(error);
-        } else {
+            this.open_error = error;
+        } else if let Some(error) = error {
             this.open_error = None;
             this.show_error_feedback(
                 format!(
@@ -1743,6 +1755,27 @@ impl ViewerWindow {
             );
         }
     }
+
+    fn retire_deleted_document(&mut self) {
+        // Opening the next book can reuse its SPAD pages, but the old document
+        // must no longer be available for saving or open-failure recovery.
+        self.document = None;
+        self.pending_open_previous_document = None;
+        self.pending_open_previous_source = None;
+        self.close_after_reading_session = None;
+        self.retained_book_display = None;
+        self.cancel_requests_for_generation(self.open_generation);
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.clear_boundary_preview();
+        self.clear_frame_cache();
+        self.pending_spad_promotions.clear();
+        if let Some(snapshot) = self.last_display_snapshot.take() {
+            self.retire_replaced_display_pages(&snapshot.pages, &HashSet::new());
+        }
+        self.reset_pending_visible_display();
+        self.cancel_obsolete_image_generation_requests();
+    }
+
     fn show_error_feedback(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.error_notification_task.take();
@@ -3260,6 +3293,14 @@ impl ViewerWindow {
     }
 
     fn prepare_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing_after_book_delete
+            || self
+                .delete_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.request.is_some())
+        {
+            return false;
+        }
         if let Some(request_id) = self.close_after_reading_session {
             return !self.pending_requests.contains_key(&request_id);
         }
@@ -3795,8 +3836,7 @@ impl ViewerWindow {
 
     fn resume_expired_slideshow_tick_after_viewport_transition(&self, cx: &mut Context<Self>) {
         if self.close_after_reading_session.is_some()
-            || self.delete_book_dialog_open
-            || self.page_range_dialog_open
+            || self.delete_dialog.is_some()
             || self.viewport_transition_active()
         {
             return;
@@ -3826,10 +3866,7 @@ impl ViewerWindow {
         {
             return;
         }
-        if self.delete_book_dialog_open
-            || self.page_range_dialog_open
-            || self.viewport_transition_active()
-        {
+        if self.delete_dialog.is_some() || self.viewport_transition_active() {
             return;
         }
         self.wait_for_slideshow_display();
@@ -3933,7 +3970,10 @@ impl ViewerWindow {
     }
 
     fn seek_to_progress(&mut self, visual_value: f32, cx: &mut Context<Self>) -> bool {
-        if self.close_after_reading_session.is_some() || self.viewport_transition_active() {
+        if self.delete_dialog.is_some()
+            || self.close_after_reading_session.is_some()
+            || self.viewport_transition_active()
+        {
             return false;
         }
         let Some((page, current_page, requested_page)) = self.document.as_ref().and_then(|doc| {
@@ -3969,29 +4009,24 @@ impl ViewerWindow {
         true
     }
 
-    fn send_ipc(&mut self, request: ViewerToLibrary) -> bool {
-        self.send_ipc_with_open_attempt(request, None)
-    }
-
-    fn send_book_navigation(
-        &mut self,
-        forward: bool,
-        request_id: u64,
-        open_attempt_id: u64,
-    ) -> bool {
+    fn send_book_navigation(&mut self, forward: bool, request_id: u64) -> bool {
         let request = if forward {
-            ViewerToLibrary::RequestNextBook { request_id }
+            ViewerToLibrary::RequestNextBook {
+                request_id,
+                source: self.source.clone(),
+                navigation_generation: self.navigation_generation,
+            }
         } else {
-            ViewerToLibrary::RequestPrevBook { request_id }
+            ViewerToLibrary::RequestPrevBook {
+                request_id,
+                source: self.source.clone(),
+                navigation_generation: self.navigation_generation,
+            }
         };
-        self.send_ipc_with_open_attempt(request, Some(open_attempt_id))
+        self.send_ipc(request)
     }
 
-    fn send_ipc_with_open_attempt(
-        &mut self,
-        request: ViewerToLibrary,
-        book_open_attempt_id: Option<u64>,
-    ) -> bool {
+    fn send_ipc(&mut self, request: ViewerToLibrary) -> bool {
         if let Some(sender) = &self.ipc_tx {
             let pending = match &request {
                 ViewerToLibrary::RequestViewerState {
@@ -4032,36 +4067,25 @@ impl ViewerWindow {
                         generation: self.open_generation,
                     },
                 )),
-                ViewerToLibrary::RequestNextBook { request_id }
-                | ViewerToLibrary::RequestPrevBook { request_id } => {
-                    let Some(open_attempt_id) = book_open_attempt_id else {
-                        return false;
-                    };
-                    Some((
-                        *request_id,
-                        PendingViewerRequest::Navigation {
-                            source: self.source.clone(),
-                            source_generation: self.open_generation,
-                            navigation_generation: self.navigation_generation,
-                            forward: matches!(&request, ViewerToLibrary::RequestNextBook { .. }),
-                            open_attempt_id,
-                        },
-                    ))
-                }
-                ViewerToLibrary::Delete { request_id, .. } => Some((
+                ViewerToLibrary::RequestNextBook { request_id, .. }
+                | ViewerToLibrary::RequestPrevBook { request_id, .. } => Some((
                     *request_id,
-                    PendingViewerRequest::DeleteBook {
-                        source: self.source.clone(),
-                        generation: self.open_generation,
-                        next_book: false,
+                    PendingViewerRequest::Navigation {
+                        navigation_generation: self.navigation_generation,
+                        forward: matches!(&request, ViewerToLibrary::RequestNextBook { .. }),
                     },
                 )),
-                ViewerToLibrary::DeleteAndNext { request_id, .. } => Some((
+                ViewerToLibrary::DeleteOpenedBook {
+                    request_id,
+                    next_book,
+                    path,
+                    ..
+                } => Some((
                     *request_id,
                     PendingViewerRequest::DeleteBook {
-                        source: self.source.clone(),
+                        source: path.clone(),
                         generation: self.open_generation,
-                        next_book: true,
+                        next_book: *next_book,
                     },
                 )),
                 ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext { request_id, .. } => Some((
@@ -4080,6 +4104,7 @@ impl ViewerWindow {
                 ViewerToLibrary::BookNavigationLanded { .. } => None,
                 ViewerToLibrary::SourceChanged { .. }
                 | ViewerToLibrary::CoverChanged { .. }
+                | ViewerToLibrary::ShowBookDeletedInLibrary { .. }
                 | ViewerToLibrary::Closed => None,
             };
             if let Some((request_id, kind)) = pending.as_ref() {
@@ -4088,7 +4113,12 @@ impl ViewerWindow {
                 }
                 self.pending_requests.insert(*request_id, kind.clone());
             }
-            let sent = sender.send(request).is_ok();
+            let sent = sender
+                .send(ViewerIpcWrite {
+                    message: request,
+                    written: None,
+                })
+                .is_ok();
             if !sent {
                 if let Some((request_id, _)) = pending.as_ref() {
                     self.pending_requests.remove(request_id);
@@ -4120,14 +4150,60 @@ impl ViewerWindow {
                     })
                 {
                     this.pending_requests.remove(&request_id);
-                    this.page_range_rebuild_in_flight = false;
-                    this.page_range_delete_error = Some(
-                        "No response from Library; the archive will be revalidated before a retry"
-                            .into(),
+                    if !this.delete_dialog_pending(request_id) {
+                        return;
+                    }
+                    this.freeze_page_range_rebuild(
+                        format!("Rebuild result is unconfirmed. Check the source and output in Library before reopening.\n{}", this.source.display()),
+                        cx,
                     );
-                    this.show_error_feedback("Page rebuild response timed out", cx);
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_book_delete_response_timeout(
+        &self,
+        request_id: u64,
+        dialog_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(PendingViewerRequest::DeleteBook {
+                    source, generation, ..
+                }) = this.pending_requests.get(&request_id)
+                else {
+                    return;
+                };
+                if !this.ipc_connected
+                    || *generation != this.open_generation
+                    || *source != this.source
+                    || !this.delete_dialog.as_ref().is_some_and(|dialog| {
+                        dialog.id == dialog_id
+                            && dialog.request == Some(request_id)
+                            && dialog.generation == *generation
+                            && dialog.path == *source
+                            && matches!(dialog.kind, ViewerDeleteKind::Book)
+                    })
+                {
+                    return;
+                }
+
+                this.unconfirmed_book_deletes
+                    .insert(crate::util::path_eq::normalize_path_for_selection(source));
+                this.pending_requests.remove(&request_id);
+                this.dismiss_delete_dialog(cx);
+                this.show_error_feedback(
+                    tr(this.app_settings.ui_language, TextKey::DeleteOutcomeUnknown),
+                    cx,
+                );
             });
         })
         .detach();
@@ -4148,7 +4224,7 @@ impl ViewerWindow {
                     })
                 {
                     this.pending_requests.remove(&request_id);
-                    this.delete_book_dialog_pending = false;
+
                     this.show_error_feedback(
                         "Library did not respond; deletion was not started",
                         cx,
@@ -4204,12 +4280,6 @@ impl ViewerWindow {
             if let Some(PendingViewerRequest::Favorite { path, previous, .. }) = request.as_ref() {
                 self.settle_favorite_display_snapshot(path, *previous);
             }
-            if matches!(
-                request,
-                Some(PendingViewerRequest::DeleteDialogProbe { .. })
-            ) {
-                self.delete_book_dialog_pending = false;
-            }
             if self.latest_navigation_request == Some(request_id) {
                 self.latest_navigation_request = None;
             }
@@ -4255,14 +4325,15 @@ impl ViewerWindow {
         {
             return Some(request_id);
         }
-        let (book_path, snapshot) = self.document.as_mut().and_then(|doc| {
+        let (book_path, source, snapshot) = self.document.as_mut().and_then(|doc| {
             doc.take_reading_session_snapshot()
-                .map(|snapshot| (doc.path.clone(), snapshot))
+                .map(|snapshot| (doc.path.clone(), doc.open_book.source().clone(), snapshot))
         })?;
         let request_id = self.next_request_id();
         let request = ViewerToLibrary::ReadingSessionFinished {
             request_id,
             book_path,
+            source: Some(source),
             displayed_any_page: snapshot.displayed_any_page,
             reached_end: snapshot.reached_end,
             resume_page: snapshot.resume_page,
@@ -4296,8 +4367,7 @@ impl ViewerWindow {
         self.stop_slideshow();
         let request_id = self.next_request_id();
         let forward = step > 0;
-        let open_attempt_id = self.reserve_open_attempt_id();
-        if !self.send_book_navigation(forward, request_id, open_attempt_id) {
+        if !self.send_book_navigation(forward, request_id) {
             self.clear_book_navigation();
             self.show_error_feedback("Library connection unavailable", cx);
             cx.notify();
@@ -4318,24 +4388,14 @@ impl ViewerWindow {
                 let Ok(event) = event else {
                     let _ = weak.update(cx, |this, cx| {
                         let close_window = this.close_after_reading_session.take().is_some();
-                        let page_range_failed = this.pending_requests.values().any(|request| {
-                            matches!(request, PendingViewerRequest::RebuildPages { .. })
-                        });
                         let favorite_failed = this.cancel_favorite_requests_on_disconnect();
                         this.ipc_tx = None;
                         this.ipc_connected = false;
-                        this.delete_book_dialog_pending = false;
+
                         this.clear_book_navigation();
                         this.pending_requests.clear();
                         this.clear_boundary_preview();
-                        if page_range_failed {
-                            this.page_range_rebuild_in_flight = false;
-                            this.page_range_retry_budget = 0;
-                            this.page_range_delete_error = Some(
-                                tr(this.app_settings.ui_language, TextKey::DeleteRangeFailed)
-                                    .to_owned(),
-                            );
-                        }
+                        this.fail_pending_delete_on_disconnect(cx);
                         if favorite_failed {
                             this.show_error_feedback(
                                 tr(this.app_settings.ui_language, TextKey::FavoriteUpdateFailed),
@@ -4380,7 +4440,6 @@ impl ViewerWindow {
                         this.ipc_tx = None;
                         this.clear_book_navigation();
                         this.cancel_favorite_requests_on_disconnect();
-                        this.delete_book_dialog_pending = false;
                         this.pending_requests.retain(|_, request| {
                             !matches!(request, PendingViewerRequest::DeleteDialogProbe { .. })
                         });
@@ -4396,7 +4455,6 @@ impl ViewerWindow {
                         this.ipc_tx = None;
                         this.clear_book_navigation();
                         let had_favorite_requests = this.cancel_favorite_requests_on_disconnect();
-                        this.delete_book_dialog_pending = false;
                         let stale_request_ids = this
                             .pending_requests
                             .iter()
@@ -4471,10 +4529,8 @@ impl ViewerWindow {
     fn slideshow_start_blocked(&self) -> bool {
         self.close_after_reading_session.is_some()
             || self.retained_book_display.is_some()
-            || self.delete_book_dialog_pending
-            || self.delete_book_dialog_open
-            || self.page_range_dialog_open
-            || self.page_range_rebuild_in_flight
+            || self.delete_probe_pending()
+            || self.delete_dialog.is_some()
             || self.delete_start.is_some()
             || self.delete_end.is_some()
             || self.active_filter_context_menu.is_some()
@@ -4489,19 +4545,6 @@ impl ViewerWindow {
         }
     }
 
-    fn clear_delete_range(&mut self, cx: &mut Context<Self>) {
-        self.stop_slideshow();
-        self.delete_start = None;
-        self.delete_end = None;
-        self.page_range_dialog_open = false;
-        self.page_range_delete_choice = PageRangeDeleteChoice::Confirm;
-        self.page_range_rebuild_in_flight = false;
-        self.page_range_retry_budget = 0;
-        self.page_range_delete_error = None;
-        self.pending_page_delete = None;
-        cx.notify();
-    }
-
     fn clear_delete_range_selection(&mut self, cx: &mut Context<Self>) {
         if self.slideshow_active() {
             return;
@@ -4509,16 +4552,6 @@ impl ViewerWindow {
         self.stop_slideshow();
         self.delete_start = None;
         self.delete_end = None;
-        cx.notify();
-    }
-
-    fn close_page_range_delete_dialog(&mut self, cx: &mut Context<Self>) {
-        self.page_range_dialog_open = false;
-        self.page_range_delete_choice = PageRangeDeleteChoice::Confirm;
-        self.page_range_rebuild_in_flight = false;
-        self.page_range_retry_budget = 0;
-        self.page_range_delete_error = None;
-        self.pending_page_delete = None;
         cx.notify();
     }
 
@@ -4902,11 +4935,21 @@ impl ViewerWindow {
     }
 
     fn set_cover_setting(&mut self, book: PathBuf, setting: CoverSetting, cx: &mut Context<Self>) {
-        self.settings.set_cover_setting(book.clone(), setting);
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        self.settings
+            .set_cover_setting(book.clone(), doc.open_book.source(), setting);
         let sent = self.send_ipc(ViewerToLibrary::CoverChanged { current_path: book });
         if !sent {
             self.show_error_feedback("Library refresh could not be sent", cx);
         }
+    }
+
+    fn delete_probe_pending(&self) -> bool {
+        self.pending_requests
+            .values()
+            .any(|request| matches!(request, PendingViewerRequest::DeleteDialogProbe { .. }))
     }
 
     fn delete_book(&mut self, cx: &mut Context<Self>) {
@@ -4914,16 +4957,26 @@ impl ViewerWindow {
             return;
         }
         self.stop_slideshow();
-        if self.delete_book_dialog_pending || self.delete_book_dialog_open {
+        if self.delete_probe_pending() || self.delete_dialog.is_some() {
             return;
         }
         if !self.has_library_capabilities() {
             self.show_error_feedback("Deleting a book requires a connected Library", cx);
             return;
         }
-        if self.document.is_none() {
+        let Some(doc) = self.document.as_ref().filter(|doc| doc.path == self.source) else {
+            return;
+        };
+        if self.unconfirmed_book_deletes.contains(
+            &crate::util::path_eq::normalize_path_for_selection(&doc.path),
+        ) {
+            self.show_error_feedback(
+                tr(self.app_settings.ui_language, TextKey::DeleteOutcomeUnknown),
+                cx,
+            );
             return;
         }
+        let revision = doc.opened_source_revision.clone();
         let request_id = self.next_request_id();
         let sent = self.send_ipc(ViewerToLibrary::RequestAdjacentBooks {
             request_id,
@@ -4936,121 +4989,72 @@ impl ViewerWindow {
         self.pending_requests.insert(
             request_id,
             PendingViewerRequest::DeleteDialogProbe {
+                revision,
                 source: self.source.clone(),
                 generation: self.open_generation,
             },
         );
-        self.delete_book_dialog_pending = true;
         self.schedule_delete_dialog_probe_timeout(request_id, cx);
         cx.notify();
     }
 
-    fn confirm_delete_book(&mut self, next_book: bool, cx: &mut Context<Self>) {
-        if self.slideshow_active() || self.retained_book_display.is_some() {
-            return;
-        }
-        self.delete_book_dialog_open = false;
-        if !self.has_library_capabilities() {
-            self.show_error_feedback("Deleting a book requires a connected Library", cx);
-            return;
-        }
-        let Some(current) = self.document.as_ref().map(|doc| doc.path.clone()) else {
+    fn confirm_delete_book(
+        &mut self,
+        id: u64,
+        next_book: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.delete_dialog.as_ref().filter(|dialog| {
+            dialog.id == id
+                && dialog.request.is_none()
+                && matches!(dialog.kind, ViewerDeleteKind::Book)
+        }) else {
             return;
         };
-        // Release file handles before the Library starts the confirmed delete.
+        if !self.delete_target_is_current(dialog) || !self.has_library_capabilities() {
+            self.delete_dialog = None;
+            window.close_dialog(cx);
+            self.show_error_feedback(tr(self.app_settings.ui_language, TextKey::DeleteFailed), cx);
+            return;
+        }
+        let path = dialog.path.clone();
+        let Some(owner_token) = self.document.as_ref().map(|doc| doc.open_book.token()) else {
+            return;
+        };
+        let book_id = BookId::from_path(&path);
         self.advance_open_generation_preserving_favorite();
         let request_id = self.next_request_id();
-        let book_id = BookId::from_path(&current);
-        if !self.send_ipc(if next_book {
-            ViewerToLibrary::DeleteAndNext {
-                request_id,
-                book_id,
-            }
-        } else {
-            ViewerToLibrary::Delete {
-                request_id,
-                book_id,
-            }
+        if self.send_ipc(ViewerToLibrary::DeleteOpenedBook {
+            request_id,
+            book_id,
+            path,
+            owner_token,
+            next_book,
         }) {
+            if let Some(dialog) = self.delete_dialog.as_mut() {
+                dialog.generation = self.open_generation;
+                dialog.request = Some(request_id);
+            }
+            self.schedule_book_delete_response_timeout(request_id, id, cx);
+        } else {
+            self.delete_dialog = None;
+            window.close_dialog(cx);
             self.show_error_feedback(tr(self.app_settings.ui_language, TextKey::DeleteFailed), cx);
         }
+        cx.notify();
     }
 
-    fn move_delete_choice(&mut self, right: bool) {
-        if self.slideshow_active() {
-            return;
-        }
-        self.delete_book_choice = match (self.delete_book_choice, right) {
-            (ViewerDeleteChoice::DeleteAndClose, false) => ViewerDeleteChoice::DeleteAndClose,
-            (ViewerDeleteChoice::DeleteAndClose, true) => ViewerDeleteChoice::DeleteAndNext,
-            (ViewerDeleteChoice::DeleteAndNext, false) => ViewerDeleteChoice::DeleteAndClose,
-            (ViewerDeleteChoice::DeleteAndNext, true) => ViewerDeleteChoice::Cancel,
-            (ViewerDeleteChoice::Cancel, false) => ViewerDeleteChoice::DeleteAndNext,
-            (ViewerDeleteChoice::Cancel, true) => ViewerDeleteChoice::Cancel,
-        };
-    }
-
-    fn activate_delete_book_choice(
-        &mut self,
-        choice: ViewerDeleteChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.slideshow_active() || !self.delete_book_dialog_open || self.page_range_dialog_open {
-            return;
-        }
-        match choice {
-            ViewerDeleteChoice::DeleteAndClose => self.confirm_delete_book(false, cx),
-            ViewerDeleteChoice::DeleteAndNext => self.confirm_delete_book(true, cx),
-            ViewerDeleteChoice::Cancel => {
-                self.delete_book_dialog_open = false;
-                self.delete_book_choice = ViewerDeleteChoice::DeleteAndNext;
-                cx.notify();
-            }
-        }
-        if !self.delete_book_dialog_open {
-            window.focus(&self.focus, cx);
-        }
-    }
-
-    fn page_range_confirm_enabled(&self) -> bool {
-        !self.page_range_rebuild_in_flight
-            && (self.page_range_delete_error.is_none() || self.page_range_retry_budget > 0)
-    }
-
-    fn activate_page_range_choice(
-        &mut self,
-        choice: PageRangeDeleteChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.slideshow_active()
-            || !self.page_range_dialog_open
-            || self.page_range_rebuild_in_flight
-        {
-            return;
-        }
-        match choice {
-            PageRangeDeleteChoice::Confirm if self.page_range_confirm_enabled() => {
-                self.page_range_delete_choice = PageRangeDeleteChoice::Confirm;
-                self.confirm_page_range_delete(cx);
-            }
-            PageRangeDeleteChoice::Confirm => {}
-            PageRangeDeleteChoice::Cancel => {
-                self.close_page_range_delete_dialog(cx);
-                let focus = if self.delete_book_dialog_open {
-                    let handles = self.dialogs.read(cx).focus_handles();
-                    match self.delete_book_choice {
-                        ViewerDeleteChoice::DeleteAndClose => handles.delete_and_close,
-                        ViewerDeleteChoice::DeleteAndNext => handles.delete_and_next,
-                        ViewerDeleteChoice::Cancel => handles.delete_cancel,
-                    }
-                } else {
-                    self.focus.clone()
-                };
-                window.focus(&focus, cx);
-            }
-        }
+    fn delete_target_is_current(&self, dialog: &ViewerDeleteDialog) -> bool {
+        dialog.generation == self.open_generation
+            && self.retained_book_display.is_none()
+            && self
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.path == dialog.path)
+            && self.source == dialog.path
+            && dialog.revision != crate::domain::page_map::SourceRevision::Unknown
+            && ViewerDocument::source_revision(&dialog.path) == dialog.revision
     }
 
     fn mark_delete_start(&mut self, cx: &mut Context<Self>) {
@@ -5105,8 +5109,13 @@ impl ViewerWindow {
         }
     }
 
-    fn delete_selected_pages(&mut self, cx: &mut Context<Self>, stop_slideshow: bool) {
-        if self.slideshow_active() {
+    fn delete_selected_pages(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        stop_slideshow: bool,
+    ) {
+        if self.slideshow_active() || self.delete_dialog.is_some() || self.delete_probe_pending() {
             return;
         }
         if stop_slideshow {
@@ -5130,7 +5139,7 @@ impl ViewerWindow {
         let low = start.min(end);
         let high = start.max(end);
         let path = doc.path.clone();
-        let book_id = BookId::from_path(&path);
+        let revision = doc.opened_source_revision.clone();
         let selected_count = (high - low + 1) as usize;
         let page_entries = &doc.page_entry_names;
         let total_pages = if page_entries.is_empty() {
@@ -5144,85 +5153,141 @@ impl ViewerWindow {
             && high < doc.page_count
             && (high as usize) < page_entries.len())
         .then(|| page_entries[low as usize..=high as usize].to_vec());
-        self.pending_page_delete = Some((path, book_id, delete_entries));
-        self.page_range_delete_choice = PageRangeDeleteChoice::Confirm;
-        self.page_range_rebuild_in_flight = false;
-        self.page_range_retry_budget = 0;
-        self.page_range_delete_error = all_pages_error.then(|| {
-            tr(
-                self.app_settings.ui_language,
-                TextKey::DeleteRangeAllPagesNotAllowed,
+        let error = if all_pages_error {
+            Some(
+                tr(
+                    self.app_settings.ui_language,
+                    TextKey::DeleteRangeAllPagesNotAllowed,
+                )
+                .to_owned(),
             )
-            .to_owned()
-        });
-        self.page_range_dialog_open = true;
-        cx.notify();
+        } else if delete_entries.is_none() {
+            Some("Archive identity is unavailable; reopen the Viewer before deleting pages".into())
+        } else {
+            None
+        };
+        let dialog = ViewerDeleteDialog {
+            id: self.next_request_id(),
+            revision,
+            path,
+            generation: self.open_generation,
+            request: None,
+            kind: ViewerDeleteKind::Range {
+                low,
+                high,
+                entries: delete_entries,
+                all_pages_selected: all_pages_error,
+                error,
+            },
+        };
+        self.open_delete_dialog(dialog, window, cx);
     }
 
-    fn confirm_page_range_delete(&mut self, cx: &mut Context<Self>) {
-        if self.slideshow_active() || self.page_range_rebuild_in_flight {
+    fn confirm_page_range_delete(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self
+            .delete_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.id == id && dialog.request.is_none())
+        {
             return;
         }
-        if self.page_range_delete_error.is_some() {
-            let _ = self.retry_page_range_delete(cx);
-            cx.notify();
-            return;
-        }
-        let Some((_, book_id, Some(delete_entries))) = self.pending_page_delete.clone() else {
-            self.page_range_delete_error = Some(
-                "Archive identity is unavailable; reopen the Viewer before deleting pages"
-                    .to_owned(),
+        self.send_page_range_delete(cx);
+    }
+
+    fn send_page_range_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.delete_dialog.as_ref() else {
+            return false;
+        };
+        let ViewerDeleteKind::Range {
+            entries: Some(entries),
+            error: None,
+            ..
+        } = &dialog.kind
+        else {
+            return false;
+        };
+        if !self.delete_target_is_current(dialog) {
+            self.fail_page_range_delete(
+                "Archive identity is unavailable. Reopen the Viewer before deleting pages.".into(),
+                cx,
             );
-            cx.notify();
-            return;
+            return false;
+        }
+        let path = dialog.path.clone();
+        let Some(owner_token) = self.document.as_ref().map(|doc| doc.open_book.token()) else {
+            return false;
         };
-        self.stop_slideshow();
-        // The Library owns the original rebuild transaction and metadata sync.
+        let book_id = BookId::from_path(&path);
+        let delete_entries = entries.clone();
         self.advance_open_generation_preserving_favorite();
-        self.page_range_rebuild_in_flight = true;
-        self.page_range_retry_budget = 1;
-        self.page_range_delete_error = None;
         let request_id = self.next_request_id();
-        self.send_ipc(ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext {
+        if !self.send_ipc(ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext {
             request_id,
             book_id,
+            path,
+            owner_token,
+            expires_at_unix_ms: crate::domain::ipc_contract::unix_time_ms().saturating_add(30_000),
             delete_entries,
-        });
-        if !self.pending_requests.contains_key(&request_id) {
-            self.page_range_rebuild_in_flight = false;
-            self.page_range_retry_budget = 0;
-            self.page_range_delete_error =
-                Some(tr(self.app_settings.ui_language, TextKey::DeleteRangeFailed).to_owned());
-        } else {
-            self.schedule_page_range_response_timeout(request_id, cx);
+        }) {
+            self.fail_page_range_delete(
+                tr(self.app_settings.ui_language, TextKey::DeleteRangeFailed).to_owned(),
+                cx,
+            );
+            return false;
         }
+        if let Some(dialog) = self.delete_dialog.as_mut() {
+            dialog.generation = self.open_generation;
+            dialog.request = Some(request_id);
+        }
+        self.schedule_page_range_response_timeout(request_id, cx);
         cx.notify();
+        true
     }
 
-    fn retry_page_range_delete(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.slideshow_active() || self.page_range_retry_budget == 0 {
-            return false;
+    fn fail_pending_delete_on_disconnect(&mut self, cx: &mut Context<Self>) {
+        match self
+            .delete_dialog
+            .as_ref()
+            .filter(|dialog| dialog.request.is_some())
+            .map(|dialog| &dialog.kind)
+        {
+            Some(ViewerDeleteKind::Book) => {
+                self.dismiss_delete_dialog(cx);
+                self.show_error_feedback(
+                    tr(self.app_settings.ui_language, TextKey::DeleteFailed),
+                    cx,
+                );
+            }
+            Some(ViewerDeleteKind::Range { .. }) => self.freeze_page_range_rebuild(
+                format!("Library disconnected. Check the rebuild result in Library before reopening.\n{}", self.source.display()),
+                cx,
+            ),
+            None => {}
         }
-        let Some((_, book_id, Some(delete_entries))) = self.pending_page_delete.clone() else {
-            return false;
-        };
-        self.page_range_retry_budget -= 1;
-        let request_id = self.next_request_id();
-        self.send_ipc(ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext {
-            request_id,
-            book_id,
-            delete_entries,
-        });
-        let sent = self.pending_requests.contains_key(&request_id);
-        if sent {
-            self.page_range_rebuild_in_flight = true;
-            self.page_range_delete_error = None;
-            self.schedule_page_range_response_timeout(request_id, cx);
-        } else {
-            self.page_range_rebuild_in_flight = false;
-            self.page_range_delete_error = Some("Library request could not be sent".into());
+    }
+
+    fn fail_page_range_delete(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.delete_dialog.as_mut()
+            && let ViewerDeleteKind::Range { error, .. } = &mut dialog.kind
+        {
+            dialog.request = None;
+            *error = Some(message);
+            cx.notify();
         }
-        sent
+    }
+
+    fn freeze_page_range_rebuild(&mut self, message: String, cx: &mut Context<Self>) {
+        self.dismiss_delete_dialog(cx);
+        self.clear_delete_range_selection(cx);
+        self.discard_reading_session_notification();
+        if let Some(doc) = self.document.as_ref() {
+            self.settings
+                .invalidate_document(&doc.path, doc.open_book.source());
+        }
+        self.retire_deleted_document();
+        self.open_error = Some(message.clone());
+        self.show_error_feedback(message, cx);
+        cx.notify();
     }
 
     fn set_spread(&mut self, cx: &mut Context<Self>) {
@@ -5238,8 +5303,9 @@ impl ViewerWindow {
             let next = next_spread_setting(&doc.spread_setting, doc.auto_spread_available());
             let path = doc.path.clone();
             doc.set_spread(next.clone(), selected_page);
+            self.settings
+                .set_spread_mode(path, doc.open_book.source(), next);
             self.enqueue_document_visible_and_neighbors(cx);
-            self.settings.set_spread_mode(path, next);
             cx.notify();
         }
     }
@@ -5257,8 +5323,9 @@ impl ViewerWindow {
             let value = !doc.cover_blank;
             let path = doc.path.clone();
             doc.set_cover_blank(value, selected_page);
+            self.settings
+                .set_cover_blank(path, doc.open_book.source(), value);
             self.enqueue_document_visible_and_neighbors(cx);
-            self.settings.set_cover_blank(path, value);
             cx.notify();
         }
     }
@@ -5276,6 +5343,7 @@ impl ViewerWindow {
         let path = doc.path.clone();
         let quality = choice.unwrap_or(self.app_settings.viewer_quality);
         let changed = doc.quality != quality;
+        let source = doc.open_book.source().clone();
         if changed {
             if let Some(doc) = self.document.as_mut() {
                 doc.set_quality(quality);
@@ -5285,7 +5353,7 @@ impl ViewerWindow {
             self.enqueue_document_visible_and_neighbors(cx);
         }
 
-        self.settings.set_quality_override(path, choice);
+        self.settings.set_quality_override(path, &source, choice);
         cx.notify();
     }
 
@@ -5296,14 +5364,16 @@ impl ViewerWindow {
         if !SLIDESHOW_INTERVAL_CHOICES.contains(&seconds) {
             return;
         }
-        let Some(path) = self.document.as_ref().map(|doc| doc.path.clone()) else {
+        let Some(doc) = self.document.as_mut() else {
             return;
         };
-        let deadline = self.document.as_mut().and_then(|document| {
-            document.set_slideshow_interval_secs(seconds, Instant::now());
-            document.slideshow_next_at()
-        });
-        self.settings.set_slideshow_interval_secs(path, seconds);
+        doc.set_slideshow_interval_secs(seconds, Instant::now());
+        self.settings.set_slideshow_interval_secs(
+            doc.path.clone(),
+            doc.open_book.source(),
+            seconds,
+        );
+        let deadline = doc.slideshow_next_at();
         if let Some(deadline) = deadline {
             self.schedule_slideshow_tick(deadline, cx);
         }
@@ -5334,10 +5404,13 @@ impl ViewerWindow {
             let stable_display_page_order = (doc.displayed_current == Some(doc.current)
                 && !doc.visible_commit_pending())
             .then(|| (doc.current, doc.display_pages()));
+            self.settings.set_reading_direction_override(
+                path.clone(),
+                doc.open_book.source(),
+                choice,
+            );
             (path, direction, stable_display_page_order, reload)
         };
-        self.settings
-            .set_reading_direction_override(path.clone(), choice);
 
         if let Some(snapshot) = self.last_display_snapshot.as_mut().filter(|snapshot| {
             crate::util::path_eq::paths_equivalent_for_selection(&snapshot.source, &path)
@@ -5385,13 +5458,9 @@ impl ViewerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delete_book_dialog_open || self.page_range_dialog_open {
+        if self.delete_dialog.is_some() {
             // GPUI dispatches bindings before the raw key capture.
             cx.propagate();
-            return;
-        }
-        if self.dialogs.read(cx).contains_key(&shortcut.key) {
-            cx.stop_propagation();
             return;
         }
         if window.focused(cx).is_some() && !self.focus.contains_focused(window, cx) {
@@ -5494,7 +5563,7 @@ impl ViewerWindow {
             }
             ViewerShortcutKind::DeletePageOrBook if self.has_library_capabilities() => {
                 if self.delete_start.is_some() && self.delete_end.is_some() {
-                    self.delete_selected_pages(cx, true);
+                    self.delete_selected_pages(window, cx, true);
                 } else {
                     self.delete_book(cx);
                 }
@@ -5523,10 +5592,10 @@ impl ViewerWindow {
 
     fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_ascii_lowercase();
-        let focus_is_outside_viewer = window
-            .focused(cx)
-            .is_some_and(|_| !self.focus.contains_focused(window, cx));
-        if focus_is_outside_viewer && !self.delete_book_dialog_open && !self.page_range_dialog_open
+        if self.delete_dialog.is_some()
+            || window
+                .focused(cx)
+                .is_some_and(|_| !self.focus.contains_focused(window, cx))
         {
             return;
         }
@@ -5534,114 +5603,18 @@ impl ViewerWindow {
             cx.stop_propagation();
             return;
         }
-        if self.delete_book_dialog_open || self.page_range_dialog_open {
+        if key == "escape" && !event.keystroke.modifiers.modified() {
+            if !event.is_held {
+                self.dispatch_shortcut(
+                    &ViewerShortcut {
+                        key,
+                        kind: ViewerShortcutKind::Escape,
+                    },
+                    window,
+                    cx,
+                );
+            }
             cx.stop_propagation();
-            if !self
-                .dialogs
-                .update(cx, |dialogs, _| dialogs.press_key(event))
-                || self.page_range_rebuild_in_flight
-            {
-                return;
-            }
-            let dialog_focus = self.dialogs.read(cx).focus_handles();
-            use crate::gpui_port::components::{cycle_dialog_focus_handles, focused_dialog_choice};
-
-            if self.page_range_dialog_open {
-                use PageRangeDeleteChoice::{Cancel, Confirm};
-                match key.as_str() {
-                    "escape" => self.activate_page_range_choice(Cancel, window, cx),
-                    "arrowleft" | "left" if self.page_range_confirm_enabled() => {
-                        self.page_range_delete_choice = Confirm;
-                        window.focus(&dialog_focus.range_confirm, cx);
-                        cx.notify();
-                    }
-                    "arrowright" | "right" => {
-                        self.page_range_delete_choice = Cancel;
-                        window.focus(&dialog_focus.range_cancel, cx);
-                        cx.notify();
-                    }
-                    "tab" => {
-                        let handles = [
-                            &dialog_focus.range_title_close,
-                            &dialog_focus.range_confirm,
-                            &dialog_focus.range_cancel,
-                        ];
-                        let without_confirm =
-                            [&dialog_focus.range_title_close, &dialog_focus.range_cancel];
-                        let enabled_handles: &[&FocusHandle] = if self.page_range_confirm_enabled()
-                        {
-                            &handles
-                        } else {
-                            &without_confirm
-                        };
-                        cycle_dialog_focus_handles(
-                            enabled_handles,
-                            event.keystroke.modifiers.shift,
-                            0,
-                            window,
-                            cx,
-                        );
-                    }
-                    "enter" | "space" => {
-                        let choice = focused_dialog_choice(
-                            window,
-                            &[
-                                (&dialog_focus.range_confirm, Confirm),
-                                (&dialog_focus.range_cancel, Cancel),
-                                (&dialog_focus.range_title_close, Cancel),
-                            ],
-                            self.page_range_delete_choice,
-                        );
-                        self.activate_page_range_choice(choice, window, cx);
-                    }
-                    _ => {}
-                }
-                return;
-            }
-
-            use ViewerDeleteChoice::{Cancel, DeleteAndClose, DeleteAndNext};
-            match key.as_str() {
-                "escape" => self.activate_delete_book_choice(Cancel, window, cx),
-                "arrowleft" | "left" | "arrowright" | "right" => {
-                    self.move_delete_choice(matches!(key.as_str(), "arrowright" | "right"));
-                    let focus = match self.delete_book_choice {
-                        DeleteAndClose => &dialog_focus.delete_and_close,
-                        DeleteAndNext => &dialog_focus.delete_and_next,
-                        Cancel => &dialog_focus.delete_cancel,
-                    };
-                    window.focus(focus, cx);
-                    cx.notify();
-                }
-                "tab" => {
-                    let handles = [
-                        &dialog_focus.delete_title_close,
-                        &dialog_focus.delete_and_close,
-                        &dialog_focus.delete_and_next,
-                        &dialog_focus.delete_cancel,
-                    ];
-                    cycle_dialog_focus_handles(
-                        &handles,
-                        event.keystroke.modifiers.shift,
-                        0,
-                        window,
-                        cx,
-                    );
-                }
-                "enter" | "space" => {
-                    let choice = focused_dialog_choice(
-                        window,
-                        &[
-                            (&dialog_focus.delete_and_close, DeleteAndClose),
-                            (&dialog_focus.delete_and_next, DeleteAndNext),
-                            (&dialog_focus.delete_cancel, Cancel),
-                            (&dialog_focus.delete_title_close, Cancel),
-                        ],
-                        self.delete_book_choice,
-                    );
-                    self.activate_delete_book_choice(choice, window, cx);
-                }
-                _ => {}
-            }
             return;
         }
         let unmodified = !event.keystroke.modifiers.control
@@ -5696,7 +5669,7 @@ impl ViewerWindow {
         if delta_y.abs() <= f32::EPSILON {
             return;
         }
-        if self.delete_book_dialog_open || self.page_range_dialog_open {
+        if self.delete_dialog.is_some() {
             self.wheel_accum = 0.0;
             return;
         }
@@ -5717,8 +5690,7 @@ impl ViewerWindow {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
-        if self.delete_book_dialog_open
-            || self.page_range_dialog_open
+        if self.delete_dialog.is_some()
             || self.active_filter_context_menu.is_some()
             || self.viewport_transition_active()
             || window

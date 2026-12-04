@@ -5,8 +5,6 @@ pub(super) struct ViewerCanvasRootInput {
     pub(super) controls_row: AnyElement,
     pub(super) progress_row: Option<AnyElement>,
     pub(super) fullscreen_activity: Option<AnyElement>,
-    pub(super) delete_dialog: Option<AnyElement>,
-    pub(super) range_dialog: Option<AnyElement>,
     pub(super) fullscreen: bool,
     pub(super) overlay_visible: bool,
     pub(super) viewport_height: f32,
@@ -31,7 +29,11 @@ impl ViewerWindow {
             .min_w(px(0.))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(|this, _, window, cx| {
+                    if this.delete_dialog.is_none() {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
             );
         if self.help_visible {
             pages_content = pages_content.child(
@@ -86,8 +88,6 @@ impl ViewerWindow {
             controls_row,
             progress_row,
             fullscreen_activity,
-            delete_dialog,
-            range_dialog,
             fullscreen,
             overlay_visible,
             viewport_height,
@@ -161,6 +161,10 @@ impl ViewerWindow {
                             return;
                         }
                         viewer.update(cx, |this, cx| {
+                            if this.delete_dialog.is_some() {
+                                this.wheel_accum = 0.;
+                                return;
+                            }
                             let selection_auto_scroll = this.title_selection_dragging
                                 && event.source == ScrollSource::Pointer
                                 && matches!(
@@ -190,13 +194,7 @@ impl ViewerWindow {
                 crate::gpui_port::theme::UiColor::Foreground,
             ))
             .track_focus(&self.focus)
-            .key_context(
-                if self.delete_book_dialog_open || self.page_range_dialog_open {
-                    crate::gpui_port::components::CONFIRMATION_KEY_CONTEXT
-                } else {
-                    VIEWER_KEY_CONTEXT
-                },
-            )
+            .key_context(VIEWER_KEY_CONTEXT)
             .on_action(cx.listener(|this, action: &ViewerShortcut, window, cx| {
                 this.dispatch_shortcut(action, window, cx);
             }))
@@ -214,26 +212,13 @@ impl ViewerWindow {
                     cx.stop_propagation();
                 }),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.delete_book_dialog_open || this.page_range_dialog_open {
-                    this.keyboard(event, window, cx);
-                } else if this.dialogs.read(cx).contains_key(&event.keystroke.key) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
-                if this
-                    .dialogs
-                    .update(cx, |dialogs, _| dialogs.release_key(&event.keystroke.key))
-                    || this.delete_book_dialog_open
-                    || this.page_range_dialog_open
-                {
+            .capture_key_up(cx.listener(|this, _: &gpui_kit::KeyUpEvent, _, cx| {
+                // The Viewer branch is separate from the Kit dialog's button path.
+                if this.delete_dialog.is_some() {
                     cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, ev, window, cx| this.keyboard(ev, window, cx)))
-            .children(delete_dialog)
-            .children(range_dialog)
             .children(fullscreen_activity)
             .child(viewer_wheel_capture);
         #[cfg(debug_assertions)]

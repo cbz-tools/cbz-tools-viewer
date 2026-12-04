@@ -16,6 +16,16 @@ pub(super) fn library_grid_shortcut_binding(
 
 pub(super) fn init_library_keybindings(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(
+            "enter",
+            gpui_kit::NoAction,
+            Some("Dialog > LibraryInformationDialogButtons"),
+        ),
+        KeyBinding::new(
+            "enter",
+            gpui_kit::NoAction,
+            Some("Dialog > LibraryEditDialogButtons"),
+        ),
         library_shortcut_binding("ctrl-l", LibraryShortcutKind::BeginPathEdit),
         library_shortcut_binding("alt-d", LibraryShortcutKind::BeginPathEdit),
         library_shortcut_binding("ctrl-f", LibraryShortcutKind::FocusSearch),

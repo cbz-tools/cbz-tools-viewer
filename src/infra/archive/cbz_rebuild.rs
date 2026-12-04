@@ -1,8 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::domain::archive::{
-    CbzRebuildPlan, CbzRebuildPlanError, CbzRebuildPlanOptions, LibraryEntry,
-};
+use crate::domain::archive::{CbzRebuildPlan, CbzRebuildPlanError};
 
 use super::{
     CbzRebuildArchiveSelection,
@@ -48,60 +46,6 @@ pub(crate) fn finalize_cbz_rebuild_prepared_tmp(
         selection: prepared.selection,
     };
     finalize_cbz_rebuild_transaction(paths, completed)
-}
-
-pub(crate) fn rebuild_cbz_archive(
-    entry: &LibraryEntry,
-    options: CbzRebuildPlanOptions,
-) -> anyhow::Result<(PathBuf, LibraryEntry)> {
-    let plan = crate::domain::archive::plan_cbz_rebuild_for_library_entry(entry, options)?;
-    let prepared = prepare_cbz_rebuild_tmp(plan)?;
-    let committed = match finalize_cbz_rebuild_prepared_tmp(prepared) {
-        Ok(committed) => committed,
-        Err(failure) => {
-            log_cbz_rebuild_transaction_failure(&failure);
-            return Err(anyhow::Error::from(failure));
-        }
-    };
-    for warning in &committed.cleanup_warnings {
-        tracing::warn!(
-            cleanup_operation = ?warning.operation,
-            cleanup_path = %warning.path.display(),
-            input_path = %committed.paths.input.display(),
-            output_path = %committed.paths.output.display(),
-            error = %warning,
-            "library.cbz_rebuild.committed_cleanup_warning"
-        );
-    }
-    let completed = committed.completed;
-    let rebuilt_path = completed.plan.output_path.clone();
-    match crate::infra::fs::scanner::scan_path(rebuilt_path.as_path()) {
-        Ok(Some(rebuilt_entry @ LibraryEntry::Archive(_))) => Ok((rebuilt_path, rebuilt_entry)),
-        Ok(Some(_)) => {
-            let error = anyhow::anyhow!(
-                "cbz rebuild output is not an archive library entry: {}",
-                rebuilt_path.display()
-            );
-            Err(committed_cbz_rebuild_sync_error(
-                rebuilt_path.as_path(),
-                error,
-            ))
-        }
-        Ok(None) => {
-            let error = anyhow::anyhow!(
-                "cbz rebuild output is not a supported library entry: {}",
-                rebuilt_path.display()
-            );
-            Err(committed_cbz_rebuild_sync_error(
-                rebuilt_path.as_path(),
-                error,
-            ))
-        }
-        Err(error) => Err(committed_cbz_rebuild_sync_error(
-            rebuilt_path.as_path(),
-            error,
-        )),
-    }
 }
 
 pub(crate) fn log_cbz_rebuild_transaction_failure(failure: &CbzRebuildTransactionFailure) {

@@ -37,9 +37,13 @@ pub enum ViewerToLibrary {
     },
     RequestNextBook {
         request_id: u64,
+        source: PathBuf,
+        navigation_generation: u64,
     },
     RequestPrevBook {
         request_id: u64,
+        source: PathBuf,
+        navigation_generation: u64,
     },
     BookNavigationLanded {
         request_id: u64,
@@ -48,26 +52,34 @@ pub enum ViewerToLibrary {
         generation: u64,
         path: PathBuf,
     },
-    DeleteAndNext {
+    DeleteOpenedBook {
         request_id: u64,
         book_id: BookId,
+        path: PathBuf,
+        owner_token: [u8; 16],
+        next_book: bool,
     },
     RebuildSelectedImagesAsCbzAndNext {
         request_id: u64,
         book_id: BookId,
+        path: PathBuf,
+        owner_token: [u8; 16],
+        expires_at_unix_ms: u64,
         delete_entries: Vec<String>,
     },
     ReadingSessionFinished {
         request_id: u64,
         book_path: PathBuf,
+        #[serde(default)]
+        source: Option<crate::gpui_port::book_access::SourceIncarnation>,
         displayed_any_page: bool,
         reached_end: bool,
         resume_page: Option<usize>,
         page_count: usize,
     },
-    Delete {
+    // One-way acknowledgement of a successful book deletion that closes the Viewer.
+    ShowBookDeletedInLibrary {
         request_id: u64,
-        book_id: BookId,
     },
     // Viewer 側の明示的 close 通知のために予約してある IPC メッセージ。
     // 現在の本運用では pipe 切断を close として扱う。
@@ -118,9 +130,11 @@ pub enum LibraryToViewer {
     },
     ApplyFilterTokenAck {
         request_id: u64,
+        active: bool,
     },
     ClearFilterAck {
         request_id: u64,
+        active: bool,
     },
     FilterStateResponse {
         request_id: u64,
@@ -129,6 +143,8 @@ pub enum LibraryToViewer {
     Deleted {
         request_id: u64,
         deleted_path: PathBuf,
+        #[serde(default)]
+        settings_cleanup_error: Option<String>,
         next_path: Option<PathBuf>,
         next_book_state: Option<ViewerBookState>,
         /// DeleteAndNext の遷移先に対する SPAD 候補。None は旧Library応答との互換用。
@@ -137,6 +153,7 @@ pub enum LibraryToViewer {
     },
     NavigateTo {
         request_id: u64,
+        revision: u64,
         path: PathBuf,
         book_state: ViewerBookState,
     },
@@ -151,12 +168,38 @@ pub enum LibraryToViewer {
     },
     NoMoreBooks {
         request_id: u64,
+        revision: u64,
+    },
+    RebuildFinished {
+        request_id: u64,
+        outcome: RebuildOutcome,
     },
     Error {
         request_id: u64,
         code: IpcErrorCode,
         retryable: bool,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RebuildOutcome {
+    OriginalIntact {
+        message: String,
+    },
+    Committed {
+        output: PathBuf,
+        next: Option<AdjacentBook>,
+        warning: Option<String>,
+    },
+    InspectDisk {
+        message: String,
+    },
+}
+
+pub(crate) fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,6 +212,8 @@ pub enum AdjacentBooksKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum IpcErrorCode {
     DeleteFailed,
+    BookOpenInViewer,
+    BookAccessBusy,
     // IPC エラー契約の互換性と将来拡張のために予約してある。
     #[allow(dead_code)]
     AccessDenied,

@@ -2,14 +2,15 @@
 //!
 //! 見開き、表紙ブランク、読書状態などを `%LOCALAPPDATA%\cbz-viewer\book_state.json` へ保存する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use crate::domain::app_settings::{ReadingDirection, ViewerQuality};
-use crate::util::archive_path::is_supported_image_path;
+use crate::gpui_port::book_access::{AccessError, SourceIncarnation};
+use crate::util::{archive_path::is_supported_image_path, path_eq::normalize_path_for_selection};
 
 const BOOK_STATE_SCHEMA_VERSION: u16 = 1;
 
@@ -255,10 +256,10 @@ impl Default for FileSettings {
     }
 }
 
-#[derive(serde::Serialize)]
-struct BookStateEnvelope {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BookStateEnvelope<T> {
     schema_version: u16,
-    books: HashMap<PathBuf, FileSettings>,
+    books: HashMap<PathBuf, T>,
 }
 
 // ── SettingsStore ─────────────────────────────────────────────────────────────
@@ -288,7 +289,7 @@ pub struct SettingsStore {
     data: HashMap<PathBuf, FileSettings>,
     file_path: PathBuf,
     file_revision: Option<(SystemTime, u64)>,
-    pending: Vec<(PathBuf, PendingField)>,
+    pending: Vec<(PathBuf, SourceIncarnation, PendingField)>,
 }
 
 impl SettingsStore {
@@ -317,6 +318,10 @@ impl SettingsStore {
         self.data = data;
         self.file_revision = revision;
         Some(cover_settings_changed)
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.data.keys().map(PathBuf::as_path)
     }
 
     pub fn get(&self, path: &Path) -> FileSettings {
@@ -351,48 +356,119 @@ impl SettingsStore {
         })
     }
 
-    fn update_field(&mut self, path: PathBuf, update: PendingField) {
-        update.apply(self.data.entry(path.clone()).or_default());
-        self.pending.push((path, update));
+    fn update_field(&mut self, path: PathBuf, source: &SourceIncarnation, update: PendingField) {
+        self.pending.push((path, source.clone(), update));
         self.flush();
     }
-    pub fn set_cover_blank(&mut self, path: PathBuf, value: bool) {
-        self.update_field(path, PendingField::CoverBlank(value));
+
+    pub fn set_cover_blank(&mut self, path: PathBuf, source: &SourceIncarnation, value: bool) {
+        self.update_field(path, source, PendingField::CoverBlank(value));
     }
-    pub fn set_cover_setting(&mut self, path: PathBuf, value: CoverSetting) {
-        self.update_field(path, PendingField::CoverSetting(value));
+
+    pub fn set_cover_setting(
+        &mut self,
+        path: PathBuf,
+        source: &SourceIncarnation,
+        value: CoverSetting,
+    ) {
+        self.update_field(path, source, PendingField::CoverSetting(value));
     }
-    pub fn set_spread_mode(&mut self, path: PathBuf, value: SpreadMode) {
-        self.update_field(path, PendingField::SpreadMode(value));
+
+    pub fn set_spread_mode(
+        &mut self,
+        path: PathBuf,
+        source: &SourceIncarnation,
+        value: SpreadMode,
+    ) {
+        self.update_field(path, source, PendingField::SpreadMode(value));
     }
-    pub fn set_slideshow_interval_secs(&mut self, path: PathBuf, value: f32) {
+
+    pub fn set_slideshow_interval_secs(
+        &mut self,
+        path: PathBuf,
+        source: &SourceIncarnation,
+        value: f32,
+    ) {
         self.update_field(
             path,
+            source,
             PendingField::Slideshow(clamp_slideshow_interval_secs(value)),
         );
     }
-    pub fn set_quality_override(&mut self, path: PathBuf, value: Option<ViewerQuality>) {
-        self.update_field(path, PendingField::Quality(value));
+
+    pub fn set_quality_override(
+        &mut self,
+        path: PathBuf,
+        source: &SourceIncarnation,
+        value: Option<ViewerQuality>,
+    ) {
+        self.update_field(path, source, PendingField::Quality(value));
     }
+
     pub fn set_reading_direction_override(
         &mut self,
         path: PathBuf,
+        source: &SourceIncarnation,
         value: Option<ReadingDirection>,
     ) {
-        self.update_field(path, PendingField::Direction(value));
+        self.update_field(path, source, PendingField::Direction(value));
     }
 
-    pub fn remove_path_from_disk(path: &Path) {
+    pub(crate) fn invalidate_document(&mut self, path: &Path, source: &SourceIncarnation) {
+        let mut removed = HashSet::from([path.to_owned()]);
+        self.pending.retain(|(path, origin, _)| {
+            if origin == source {
+                removed.insert(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.data.retain(|path, _| {
+            !removed.contains(path) && normalize_path_for_selection(path) != source.key()
+        });
+    }
+
+    pub(crate) fn remove_confirmed_paths_from_disk<'a>(
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> anyhow::Result<()> {
         let file_path = settings_json_path();
-        let Ok(_lock) = crate::infra::config_io::lock_for_update(&file_path) else {
-            tracing::warn!(path = %file_path.display(), "failed to lock book settings");
-            return;
+        let _lock = crate::infra::config_io::lock_for_update(&file_path)?;
+        Self::remove_paths_locked(&file_path, paths)
+    }
+
+    pub(crate) fn purge_removed_paths_from_disk<'a>(
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> anyhow::Result<()> {
+        let file_path = settings_json_path();
+        let mut attempts = 0;
+        let _lock = loop {
+            match crate::infra::config_io::try_lock_for_update(&file_path) {
+                Ok(lock) => break lock,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && attempts < 3 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
         };
-        let mut data = load_book_state_books(&file_path);
-        if data.remove(path).is_none() {
-            return;
+        Self::remove_paths_locked(&file_path, paths)
+    }
+
+    fn remove_paths_locked<'a>(
+        file_path: &Path,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> anyhow::Result<()> {
+        let mut data = read_book_state_envelope::<FileSettings>(file_path)?;
+        let old_len = data.len();
+        for path in paths {
+            data.remove(path);
         }
-        write_book_state(&file_path, data);
+        anyhow::ensure!(
+            data.len() == old_len || write_book_state(file_path, data),
+            "Could not write the book settings file"
+        );
+        Ok(())
     }
 
     pub fn rename_path_on_disk(old_path: &Path, new_path: &Path) {
@@ -411,6 +487,37 @@ impl SettingsStore {
 
     pub fn update_reading_session_on_disk(
         path: &Path,
+        source: &SourceIncarnation,
+        displayed_any_page: bool,
+        reached_end: bool,
+        resume_page: Option<usize>,
+        page_count: usize,
+    ) {
+        // This runs on the Library IPC worker, before the corresponding ACK.
+        for attempt in 0..40 {
+            match source.with_write_access(path, || {
+                Self::write_reading_session(
+                    path,
+                    displayed_any_page,
+                    reached_end,
+                    resume_page,
+                    page_count,
+                );
+            }) {
+                Err(AccessError::Busy(_)) if attempt < 39 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "reading session write skipped");
+                    return;
+                }
+                Ok(_) => return,
+            }
+        }
+    }
+
+    fn write_reading_session(
+        path: &Path,
         displayed_any_page: bool,
         reached_end: bool,
         resume_page: Option<usize>,
@@ -421,8 +528,11 @@ impl SettingsStore {
             tracing::warn!(path = %file_path.display(), "failed to lock book settings");
             return;
         };
-        let mut data = load_book_state_books(&file_path);
-        let book_path = reading_session_book_path(path);
+        let Ok(mut data) = read_book_state_for_update(&file_path) else {
+            tracing::warn!(path = %file_path.display(), "failed to read book settings for reading update");
+            return;
+        };
+        let book_path = actual_book_settings_path(path).to_owned();
         let mut settings = data.get(&book_path).cloned().unwrap_or_default();
         if !apply_reading_session_update(
             &mut settings,
@@ -438,23 +548,189 @@ impl SettingsStore {
     }
 
     pub fn flush(&mut self) {
-        if self.pending.is_empty() {
-            return;
+        let mut blocked = HashSet::new();
+        for (path, source, field) in std::mem::take(&mut self.pending) {
+            if blocked.contains(source.key()) {
+                self.pending.push((path, source, field));
+                continue;
+            }
+            let result = source.with_write_access(&path, || -> anyhow::Result<()> {
+                let _lock = crate::infra::config_io::try_lock_for_update(&self.file_path)?;
+                let mut data = read_book_state_for_update(&self.file_path)?;
+                field.apply(data.entry(path.clone()).or_default());
+                anyhow::ensure!(
+                    write_book_state(&self.file_path, data.clone()),
+                    "Could not write the book settings file"
+                );
+                self.data = data;
+                self.file_revision = settings_file_revision(&self.file_path);
+                Ok(())
+            });
+            match result {
+                Ok(Some(Ok(()))) => {}
+                Ok(None) => {
+                    // Remove the optimistic value, retaining any fresh disk value.
+                    if let Some(settings) = load_book_state_books(&self.file_path).remove(&path) {
+                        self.data.insert(path, settings);
+                    } else {
+                        self.data.remove(&path);
+                    }
+                }
+                result => {
+                    tracing::debug!(?result, path = %path.display(), "book field write deferred");
+                    blocked.insert(source.key().to_owned());
+                    self.pending.push((path, source, field));
+                }
+            }
         }
-        let Ok(_lock) = crate::infra::config_io::lock_for_update(&self.file_path) else {
-            tracing::warn!(path = %self.file_path.display(), "failed to lock book settings");
-            return;
-        };
-        let mut data = load_book_state_books(&self.file_path);
-        for (path, field) in &self.pending {
-            field.apply(data.entry(path.clone()).or_default());
-        }
-        if write_book_state(&self.file_path, data.clone()) {
-            self.pending.clear();
-            self.data = data;
-            self.file_revision = settings_file_revision(&self.file_path);
+        for (path, _, field) in &self.pending {
+            field.apply(self.data.entry(path.clone()).or_default());
         }
     }
+}
+
+/// Index saved paths lexically once per operation. The guard supplies the
+/// removal name, using the resolved key for ordinary paths. An old alias
+/// outside those path trees requires resolving unrelated saved paths and is
+/// left alone.
+pub(crate) struct SavedBookPaths {
+    paths: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    pub(crate) read_error: Option<anyhow::Error>,
+}
+
+fn lexical_settings_key(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    normalize_path_for_selection(&absolute)
+}
+
+impl SavedBookPaths {
+    pub(crate) fn load<'a>(memory_paths: impl Iterator<Item = &'a Path>) -> Self {
+        let (disk, read_error) =
+            match read_book_state_envelope::<serde::de::IgnoredAny>(&settings_json_path()) {
+                Ok(data) => (data, None),
+                Err(error) => (HashMap::new(), Some(error)),
+            };
+        let mut paths = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
+        for path in memory_paths.map(Path::to_owned).chain(disk.into_keys()) {
+            if !path.as_os_str().is_empty() && !path.as_os_str().as_encoded_bytes().contains(&0) {
+                paths
+                    .entry(lexical_settings_key(&path))
+                    .or_default()
+                    .push(path);
+            }
+        }
+        Self { paths, read_error }
+    }
+
+    pub(crate) fn capture(
+        &self,
+        path: &Path,
+        directory: bool,
+        removal: &str,
+    ) -> DeletedBookSettings {
+        let lexical = lexical_settings_key(path);
+        let mut candidates = HashSet::new();
+        // A final-component junction or symlink removes only its directory
+        // entry. Its resolved target tree survives and needs no probes.
+        for root in [lexical.as_str(), removal] {
+            candidates.extend(self.paths.get(root).into_iter().flatten().cloned());
+            if directory {
+                let prefix = format!(
+                    "{}{}",
+                    root.trim_end_matches(std::path::MAIN_SEPARATOR),
+                    std::path::MAIN_SEPARATOR
+                );
+                for (_, paths) in self
+                    .paths
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                {
+                    candidates.extend(paths.iter().cloned());
+                }
+            }
+        }
+        let mut error = None;
+        let candidates = candidates
+            .into_iter()
+            .map(|path| {
+                // Only partial recursive removal needs proof of prior existence.
+                let existed = directory
+                    && match path.try_exists() {
+                        Ok(existed) => existed,
+                        Err(io_error) => {
+                            error = Some(io_error.into());
+                            false
+                        }
+                    };
+                (path, existed)
+            })
+            .collect();
+        DeletedBookSettings { candidates, error }
+    }
+}
+
+pub(crate) struct DeletedBookSettings {
+    candidates: Vec<(PathBuf, bool)>,
+    error: Option<anyhow::Error>,
+}
+
+impl DeletedBookSettings {
+    pub(crate) fn removed_paths(
+        self,
+        partial: bool,
+        replacement: Option<&Path>,
+    ) -> (Vec<PathBuf>, anyhow::Result<()>) {
+        let mut removed = Vec::new();
+        let mut error = self.error;
+        for (path, existed) in self.candidates {
+            if !partial || existed {
+                match path.try_exists() {
+                    Ok(false) => removed.push(path),
+                    Ok(true) => {
+                        if let Some(replacement) = replacement {
+                            match std::fs::canonicalize(&path) {
+                                Ok(resolved) if resolved == replacement => removed.push(path),
+                                Ok(_) => {}
+                                Err(io_error) => error = Some(io_error.into()),
+                            }
+                        }
+                    }
+                    Err(io_error) => error = Some(io_error.into()),
+                }
+            }
+        }
+        (removed, error.map_or(Ok(()), Err))
+    }
+}
+
+fn read_book_state_envelope<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> anyhow::Result<HashMap<PathBuf, T>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let BookStateEnvelope {
+        schema_version,
+        books,
+    } = serde_json::from_str(&text)?;
+    anyhow::ensure!(
+        schema_version == BOOK_STATE_SCHEMA_VERSION,
+        "Invalid book state schema"
+    );
+    Ok(books)
+}
+
+fn read_book_state_for_update(path: &Path) -> anyhow::Result<HashMap<PathBuf, FileSettings>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let data = load_book_state_from_value(serde_json::from_str(&text)?)
+        .ok_or_else(|| anyhow::anyhow!("Invalid book state schema"))?;
+    Ok(sanitize_book_settings(data))
 }
 
 // ── 内部 ─────────────────────────────────────────────────────────────────────
@@ -539,8 +815,11 @@ fn load_book_state_from_value(value: serde_json::Value) -> Option<HashMap<PathBu
     Some(books)
 }
 
-fn reading_session_book_path(path: &Path) -> PathBuf {
-    book_settings_path(path)
+pub(crate) fn actual_book_settings_path(path: &Path) -> &Path {
+    if is_supported_image_path(path) && path.is_dir() {
+        return path;
+    }
+    book_settings_path_ref(path)
 }
 
 pub(crate) fn book_settings_path(path: &Path) -> PathBuf {

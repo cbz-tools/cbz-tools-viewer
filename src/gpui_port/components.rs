@@ -7,8 +7,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Div, ElementId, FocusHandle, Hsla,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent,
-    NoAction, ParentElement, Styled, Window, div, px, svg,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, ParentElement, Styled, Window,
+    div, px, svg,
 };
 
 pub(crate) const TOOLBAR_HEIGHT: f32 = 32.0;
@@ -222,6 +222,42 @@ pub(crate) fn dialog_body(cx: &App) -> Div {
         .bg(super::theme::color(cx, super::theme::UiColor::Background))
 }
 
+pub(crate) fn dialog_action_row<const N: usize>(actions: [FocusHandle; N]) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.))
+        .capture_key_down(move |event, window, cx| {
+            if event.keystroke.modifiers != Default::default() {
+                return;
+            }
+            let right = match event.keystroke.key.as_str() {
+                "left" => false,
+                "right" => true,
+                _ => return,
+            };
+            let Some(index) = actions.iter().position(|action| action.is_focused(window)) else {
+                return;
+            };
+            let next = if right {
+                actions.get(index + 1)
+            } else {
+                index
+                    .checked_sub(1)
+                    .and_then(|previous| actions.get(previous))
+            };
+            if let Some(next) = next {
+                window.focus(next, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+}
+
+pub(crate) fn sized_dialog_button(button: Button, width: f32) -> Button {
+    button.w(px(width)).max_w_full().h(px(31.)).focus_ring(true)
+}
+
 pub(crate) fn dialog_actions() -> Div {
     div()
         .w_full()
@@ -229,120 +265,6 @@ pub(crate) fn dialog_actions() -> Div {
         .justify_center()
         .gap(px(8.))
         .mt(px(16.))
-}
-
-pub(crate) const CONFIRMATION_KEY_CONTEXT: &str = "CbzConfirmation";
-
-pub(crate) fn init_confirmation_keybindings(cx: &mut App) {
-    // Kit Root's bindings otherwise run before the raw modal key capture.
-    cx.bind_keys(
-        ["tab", "shift-tab", "ctrl-c", "cmd-c"]
-            .map(|key| KeyBinding::new(key, NoAction, Some(CONFIRMATION_KEY_CONTEXT))),
-    );
-}
-
-#[derive(Default)]
-pub(crate) struct DialogKeyCapture {
-    pressed: [bool; 3],
-}
-
-impl DialogKeyCapture {
-    fn index(key: &str) -> Option<usize> {
-        match key {
-            "enter" => Some(0),
-            "space" => Some(1),
-            "escape" => Some(2),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn contains(&self, key: &str) -> bool {
-        Self::index(key).is_some_and(|index| self.pressed[index])
-    }
-
-    /// Returns whether a modal can execute this press. Its release is captured
-    /// by the window root even when the operation dismisses the dialog.
-    pub(crate) fn press(&mut self, event: &KeyDownEvent) -> bool {
-        if let Some(index) = Self::index(&event.keystroke.key) {
-            let was_pressed = std::mem::replace(&mut self.pressed[index], true);
-            return !was_pressed && !event.is_held && !event.keystroke.modifiers.modified();
-        }
-        true
-    }
-
-    pub(crate) fn release(&mut self, key: &str) -> bool {
-        Self::index(key).is_some_and(|index| std::mem::take(&mut self.pressed[index]))
-    }
-}
-
-pub(crate) fn focused_dialog_choice<T: Copy>(
-    window: &Window,
-    choices: &[(&FocusHandle, T)],
-    selected: T,
-) -> T {
-    choices
-        .iter()
-        .find(|(focus, _)| focus.is_focused(window))
-        .map_or(selected, |(_, choice)| *choice)
-}
-
-pub(crate) fn cycle_dialog_focus_handles(
-    handles: &[&FocusHandle],
-    backwards: bool,
-    fallback_index: usize,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if handles.is_empty() {
-        return;
-    }
-    let current = handles.iter().position(|handle| handle.is_focused(window));
-    let index = match current {
-        Some(index) if backwards => index.checked_sub(1).unwrap_or(handles.len() - 1),
-        Some(index) => (index + 1) % handles.len(),
-        None if backwards => handles.len() - 1,
-        None => fallback_index.min(handles.len() - 1),
-    };
-    window.focus(handles[index], cx);
-}
-
-pub(crate) fn cycle_dialog_focus_scope(
-    scope: &FocusHandle,
-    backwards: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if scope.contains_focused(window, cx) {
-        if backwards {
-            window.focus_prev(cx);
-        } else {
-            window.focus_next(cx);
-        }
-        if scope.contains_focused(window, cx) {
-            return;
-        }
-    }
-
-    window.focus(scope, cx);
-    if !backwards {
-        window.focus_next(cx);
-        return;
-    }
-
-    let mut last_inside = None;
-    for _ in 0..64 {
-        window.focus_next(cx);
-        let Some(current) = window.focused(cx) else {
-            break;
-        };
-        if !scope.contains_focused(window, cx) {
-            break;
-        }
-        last_inside = Some(current);
-    }
-    if let Some(last_inside) = last_inside {
-        window.focus(&last_inside, cx);
-    }
 }
 
 #[derive(Clone, Copy)]

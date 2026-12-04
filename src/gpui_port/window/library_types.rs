@@ -55,7 +55,7 @@ pub(super) const VIEWER_WHEEL_LINE_SCROLL_SPEED: f32 = 40.0;
 pub(super) const LIBRARY_KEY_CONTEXT: &str = "Library";
 pub(super) const LIBRARY_GRID_KEY_CONTEXT: &str = "LibraryGrid";
 
-pub(super) struct LibraryStatusNotification;
+pub(super) struct LibraryNotification;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GridSelectionDirection {

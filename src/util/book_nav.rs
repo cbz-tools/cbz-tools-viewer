@@ -122,22 +122,11 @@ pub fn available_navigation_target_path(
     }
 }
 
-pub fn available_adjacent_paths(
+pub(crate) fn available_adjacent_paths_at(
     books: &[PathBuf],
-    current_path: &Path,
     current_present: bool,
-    anchor_index: usize,
+    insertion_index: usize,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let insertion_index = if current_present {
-        let Some(current_index) = books.iter().position(|path| {
-            crate::util::path_eq::paths_equivalent_for_selection(path.as_path(), current_path)
-        }) else {
-            return (None, None);
-        };
-        current_index
-    } else {
-        anchor_index.min(books.len())
-    };
     (
         available_navigation_path_before(books, insertion_index),
         available_navigation_path_after(

@@ -4,36 +4,19 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content_has_overflow = self.content_scroll.max_offset().y > px(0.);
         #[cfg(target_os = "windows")]
-        crate::platform::windows_window::install_caption_keyboard_menu_handler(
-            window,
-            !self.clear_cache_dialog_open && !self.clear_cache_error_open,
-        );
-
-        let cache_dialog_has_focus = self.clear_cache_confirm_focus.is_focused(window)
-            || self.clear_cache_cancel_focus.is_focused(window)
-            || self.clear_cache_close_focus.is_focused(window);
-        let cache_error_has_focus = self.clear_cache_error_focus.is_focused(window)
-            || self.clear_cache_error_action_focus.is_focused(window);
-        if self.clear_cache_error_open && !cache_error_has_focus {
-            window.focus(&self.clear_cache_error_action_focus, cx);
-        } else if self.clear_cache_dialog_open && !cache_dialog_has_focus {
-            let initial_focus = if self.clear_cache_choice {
-                &self.clear_cache_confirm_focus
-            } else {
-                &self.clear_cache_cancel_focus
-            };
-            window.focus(initial_focus, cx);
-        } else if !self.clear_cache_dialog_open
-            && !self.clear_cache_error_open
-            && (cache_dialog_has_focus || cache_error_has_focus)
         {
-            self.restore_clear_cache_focus(window, cx);
+            let allow_caption_menu =
+                !window.has_active_dialog(cx) && !self.library_action_pending(cx);
+            crate::platform::windows_window::install_caption_keyboard_menu_handler(
+                window,
+                allow_caption_menu,
+            );
         }
+
         let lang = self.settings.ui_language;
         let rows = self.render_setting_rows(lang, cx);
         let tab_title = self.active_tab.label(lang);
         let tab_sections = self.render_tab_sections(lang, cx);
-        let clear_cache_dialog = self.render_clear_cache_dialog(lang, cx);
 
         let viewport = window.viewport_size();
         let viewport_w = viewport.width / px(1.);
@@ -55,9 +38,7 @@ impl Render for SettingsWindow {
                 content_has_overflow,
                 cx,
             ))
-            .child(footer)
-            .children(clear_cache_dialog)
-            .children(self.render_clear_cache_error_dialog(lang, cx));
+            .child(footer);
 
         self.render_modal_content(
             content,
@@ -121,86 +102,28 @@ impl SettingsWindow {
                     }
                 }),
             )
+            .capture_key_down(cx.listener(|this, _, window, cx| {
+                if this.cache_dialog.is_some()
+                    || window.has_active_dialog(cx)
+                    || this.library_action_pending(cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_up(cx.listener(|this, _, window, cx| {
+                if this.cache_dialog.is_some()
+                    || window.has_active_dialog(cx)
+                    || this.library_action_pending(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if this.clear_cache_error_open {
-                        match event.keystroke.key.to_ascii_lowercase().as_str() {
-                            "escape" => this.dismiss_clear_cache_error(window, cx),
-                            "tab" => {
-                                let handles = [
-                                    &this.clear_cache_error_focus,
-                                    &this.clear_cache_error_action_focus,
-                                ];
-                                crate::gpui_port::components::cycle_dialog_focus_handles(
-                                    &handles,
-                                    event.keystroke.modifiers.shift,
-                                    0,
-                                    window,
-                                    cx,
-                                );
-                            }
-                            "enter"
-                                if this.clear_cache_error_focus.is_focused(window)
-                                    || this.clear_cache_error_action_focus.is_focused(window) =>
-                            {
-                                return;
-                            }
-                            "enter" => this.dismiss_clear_cache_error(window, cx),
-                            _ => {}
-                        }
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        return;
+                    if !event.is_held && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        this.close(window, cx);
                     }
-                    if !this.clear_cache_dialog_open {
-                        if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                            this.close(window, cx);
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    match event.keystroke.key.to_ascii_lowercase().as_str() {
-                        "escape" => {
-                            this.close_clear_cache_dialog(window, cx);
-                        }
-                        "arrowleft" | "left" => {
-                            this.clear_cache_choice = true;
-                            window.focus(&this.clear_cache_confirm_focus, cx);
-                            cx.notify();
-                        }
-                        "arrowright" | "right" => {
-                            this.clear_cache_choice = false;
-                            window.focus(&this.clear_cache_cancel_focus, cx);
-                            cx.notify();
-                        }
-                        "tab" => {
-                            let handles = [
-                                &this.clear_cache_close_focus,
-                                &this.clear_cache_confirm_focus,
-                                &this.clear_cache_cancel_focus,
-                            ];
-                            crate::gpui_port::components::cycle_dialog_focus_handles(
-                                &handles,
-                                event.keystroke.modifiers.shift,
-                                0,
-                                window,
-                                cx,
-                            );
-                        }
-                        "enter"
-                            if this.clear_cache_close_focus.is_focused(window)
-                                || this.clear_cache_confirm_focus.is_focused(window)
-                                || this.clear_cache_cancel_focus.is_focused(window) =>
-                        {
-                            return;
-                        }
-                        "enter" if this.clear_cache_choice => this.perform_clear_cache(window, cx),
-                        "enter" => {
-                            this.close_clear_cache_dialog(window, cx);
-                        }
-                        _ => {}
-                    }
-                    window.prevent_default();
                     cx.stop_propagation();
                 }),
             )
@@ -386,198 +309,169 @@ impl SettingsWindow {
             content.into_any_element()
         }
     }
-}
-
-impl SettingsWindow {
-    fn render_clear_cache_error_dialog(
-        &self,
-        lang: UiLanguage,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.clear_cache_error_open.then(|| {
-            crate::gpui_port::components::modal_input_barrier(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba(0x00000066))
-                    .track_focus(&self.clear_cache_focus_scope)
-                    .child(
-                        crate::gpui_port::components::dialog_surface(520., cx)
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .child(crate::gpui_port::components::dialog_header(
-                                tr(lang, TextKey::CacheClearFailed),
-                                crate::gpui_port::components::icon_button(
-                                    Button::new("dismiss-cache-clear-error-title")
-                                        .accessibility_label(tr(lang, TextKey::Close))
-                                        .track_focus(&self.clear_cache_error_focus)
-                                        .child(crate::gpui_port::window::dialog_close_icon(14., cx)),
-                                    24.,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dismiss_clear_cache_error(window, cx)
-                                })),
-                                cx,
-                            ))
-                            .child(
-                                crate::gpui_port::components::dialog_body(cx)
-                                    .mt(px(8.))
-                                    .child(
-                                        div()
-                                            .text_color(crate::gpui_port::theme::color(
-                                                cx,
-                                                crate::gpui_port::theme::UiColor::Destructive,
-                                            ))
-                                            .child(tr(lang, TextKey::CacheClearFailed)),
-                                    )
-                                    .child(crate::gpui_port::components::dialog_actions().child(
-                                        crate::gpui_port::components::dialog_action_button_with_focus(
-                                            "dismiss-cache-clear-error",
-                                            132.,
-                                            tr(lang, TextKey::Close),
-                                            true,
-                                            crate::gpui_port::components::DialogActionVariant::Primary,
-                                            false,
-                                            Some(&self.clear_cache_error_action_focus),
-                                            cx,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.dismiss_clear_cache_error(window, cx)
-                                            }),
-                                        ),
-                                    )),
-                            ),
-                    ),
-            )
-            .into_any_element()
-        })
-    }
-}
-
-impl SettingsWindow {
-    fn render_clear_cache_dialog(
+    pub(super) fn open_cache_dialog(
         &mut self,
-        lang: UiLanguage,
+        error: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.clear_cache_dialog_open.then(|| {
-            let clear_selected = self.clear_cache_choice;
-            crate::gpui_port::components::modal_input_barrier(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba(0x00000000))
-                    .track_focus(&self.clear_cache_focus_scope)
-                    .child(
-                        crate::gpui_port::components::dialog_surface(520., cx)
-                            .flex()
-                            .flex_col()
-                            .child(crate::gpui_port::components::dialog_header(
-                                tr(lang, TextKey::CacheClearConfirmTitle),
-                                crate::gpui_port::components::icon_button(
-                                    Button::new("close-cache-clear-confirmation")
-                                        .accessibility_label(tr(lang, TextKey::Close))
-                                        .track_focus(&self.clear_cache_close_focus)
-                                        .child(crate::gpui_port::window::dialog_close_icon(14., cx)),
-                                    24.,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.close_clear_cache_dialog(window, cx)
-                                    },
-                                )),
-                                cx,
-                            ))
-                            .child(
-                                crate::gpui_port::components::dialog_body(cx)
-                                    .mt(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                Icon::new(AssetIconName::RefreshCw)
-                                                    .size(px(22.))
-                                                    .text_color(crate::gpui_port::theme::color(
-                                                        cx,
-                                                        crate::gpui_port::theme::UiColor::Foreground,
-                                                    )),
-                                            )
-                                            .child(
-                                                div().child(tr(
-                                                    lang,
-                                                    TextKey::CacheClearConfirmQuestion,
-                                                )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(8.))
-                                            .text_size(px(11.5))
-                                            .text_color(crate::gpui_port::theme::color(
-                                                cx,
-                                                crate::gpui_port::theme::UiColor::MutedForeground,
-                                            ))
-                                            .child(tr(
-                                                lang,
-                                                TextKey::CacheClearConfirmDescription,
-                                            )),
-                                    )
-                                    .child(
-                                        crate::gpui_port::components::dialog_actions()
-                                            .child(
-                                                crate::gpui_port::components::dialog_action_button_with_focus(
-                                                    "confirm-cache-clear",
-                                                    132.,
-                                                    tr(lang, TextKey::CacheClearConfirmAction),
-                                                    clear_selected,
-                                                    crate::gpui_port::components::DialogActionVariant::Danger,
-                                                    false,
-                                                    Some(&self.clear_cache_confirm_focus),
-                                                    cx,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.perform_clear_cache(window, cx)
-                                                    }),
-                                                ),
-                                            )
-                                            .child(
-                                                crate::gpui_port::components::dialog_action_button_with_focus(
-                                                    "cancel-cache-clear",
-                                                    132.,
-                                                    tr(lang, TextKey::Cancel),
-                                                    !clear_selected,
-                                                    crate::gpui_port::components::DialogActionVariant::Secondary,
-                                                    false,
-                                                    Some(&self.clear_cache_cancel_focus),
-                                                    cx,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.close_clear_cache_dialog(window, cx)
-                                                    }),
-                                                ),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-        })
-    }
-}
+    ) {
+        use crate::gpui_port::components::{dialog_action_row, sized_dialog_button};
 
-impl SettingsWindow {
+        let initial_focus = cx.focus_handle();
+        let primary_focus = initial_focus.clone();
+        let cancel_focus = cx.focus_handle();
+        let dialog = Rc::new(());
+        self.cache_dialog = Some(dialog.clone());
+        let panel = cx.weak_entity();
+        let lang = self.settings.ui_language;
+        window.open_dialog(cx, move |shell, _, cx| {
+            let cancel_panel = panel.clone();
+            let cancel_dialog = dialog.clone();
+            let close_panel = panel.clone();
+            let close_dialog = dialog.clone();
+            let title = if error {
+                TextKey::CacheClearFailed
+            } else {
+                TextKey::CacheClearConfirmTitle
+            };
+            let mut shell = shell
+                .title(tr(lang, title))
+                .width(px(520.))
+                .centered()
+                .entrance(DialogEntrance::None)
+                .overlay(error)
+                .overlay_closable(false)
+                .on_ok(|_, _, cx| {
+                    // The focused Kit button owns activation, including the title close button.
+                    cx.propagate();
+                    false
+                })
+                .on_cancel(move |_, window, cx| {
+                    window.has_active_dialog(cx)
+                        && cancel_panel.upgrade().is_some_and(|panel| {
+                            panel.update(cx, |this, cx| this.owns_cache_dialog(&cancel_dialog, cx))
+                        })
+                })
+                .on_close(move |_, _, cx| {
+                    let _ = close_panel.update(cx, |this, cx| {
+                        if this.owns_cache_dialog(&close_dialog, cx) {
+                            this.cache_dialog = None;
+                            cx.notify();
+                        }
+                    });
+                });
+
+            let mut actions = if error {
+                div().flex()
+            } else {
+                dialog_action_row([primary_focus.clone(), cancel_focus.clone()])
+            }
+            .justify_end();
+            if !error {
+                let panel = panel.clone();
+                let dialog = dialog.clone();
+                actions = actions.child(
+                    sized_dialog_button(Button::new("confirm-cache-clear"), 132.)
+                        .track_focus(&primary_focus)
+                        .danger()
+                        .label(tr(lang, TextKey::CacheClearConfirmAction))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = panel.update(cx, |this, cx| {
+                                if !this.owns_cache_dialog(&dialog, cx)
+                                    || !window.has_active_dialog(cx)
+                                    || this.library_action_pending(cx)
+                                {
+                                    return;
+                                }
+                                let result = this.perform_clear_cache(cx);
+                                // Explicit close restores the trigger synchronously. Opening the
+                                // error immediately afterward captures that same return focus.
+                                window.close_dialog(cx);
+                                this.cache_dialog = None;
+                                if result.is_err() {
+                                    this.open_cache_dialog(true, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+            }
+            let panel = panel.clone();
+            let dialog = dialog.clone();
+            let dismiss = if error {
+                sized_dialog_button(Button::new("dismiss-cache-clear-error"), 132.)
+                    .track_focus(&primary_focus)
+                    .primary()
+                    .label(tr(lang, TextKey::Close))
+            } else {
+                sized_dialog_button(Button::new("cancel-cache-clear"), 132.)
+                    .track_focus(&cancel_focus)
+                    .secondary()
+                    .label(tr(lang, TextKey::Cancel))
+            };
+            actions = actions.child(dismiss.on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = panel.update(cx, |this, cx| {
+                    if this.owns_cache_dialog(&dialog, cx) && window.has_active_dialog(cx) {
+                        window.close_dialog(cx);
+                        this.cache_dialog = None;
+                        cx.notify();
+                    }
+                });
+            }));
+
+            shell = if error {
+                shell.child(
+                    div()
+                        .text_color(crate::gpui_port::theme::color(
+                            cx,
+                            crate::gpui_port::theme::UiColor::Destructive,
+                        ))
+                        .child(tr(lang, TextKey::CacheClearFailed)),
+                )
+            } else {
+                shell.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(Icon::new(AssetIconName::RefreshCw).size(px(22.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(tr(lang, TextKey::CacheClearConfirmQuestion)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(crate::gpui_port::theme::color(
+                                    cx,
+                                    crate::gpui_port::theme::UiColor::MutedForeground,
+                                ))
+                                .child(tr(lang, TextKey::CacheClearConfirmDescription)),
+                        ),
+                )
+            };
+            shell.footer(actions)
+        });
+        window.focus(&initial_focus, cx);
+        cx.notify();
+    }
+
     fn render_tab_sections(&mut self, lang: UiLanguage, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let web_forms = self.render_web_search_forms(lang, cx);
         let tool_forms = self.render_external_tool_forms(lang, cx);
@@ -719,6 +613,7 @@ impl SettingsWindow {
                 .child(tr(lang, TextKey::CacheClear))
                 .child(
                     Button::new("clear-cache")
+                        .track_focus(&self.clear_cache_button_focus)
                         .label(tr(lang, TextKey::CacheClearConfirmAction))
                         .icon(
                             Icon::new(AssetIconName::RefreshCw)

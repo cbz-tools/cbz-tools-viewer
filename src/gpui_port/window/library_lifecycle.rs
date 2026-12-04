@@ -17,6 +17,7 @@ impl LibraryInitialState {
         // opens a window and takes the launch App borrow.
         let resources = detect_pc_resources();
         let app_settings = AppSettings::load_with_resources(&resources);
+        model.set_navigation_resume(app_settings.resume_from_last_reading_position);
         Self {
             model,
             resources,
@@ -28,14 +29,11 @@ impl LibraryInitialState {
 
 impl LibraryWindow {
     pub(super) fn has_modal_input_blocker(&self) -> bool {
-        modal_input_blocked(
-            self.pending_confirmation.is_some(),
-            self.settings_panel.is_some(),
-            self.rename_dialog.is_some(),
-            self.properties_dialog.is_some(),
-            self.group_dialog.is_some(),
-            self.about_dialog_open,
-        )
+        self.confirmation_blocks_library_input() || self.settings_panel.is_some()
+    }
+
+    pub(in crate::gpui_port) fn confirmation_blocks_library_input(&self) -> bool {
+        self.pending_confirmation.is_some() || self.close_after_added_history_save
     }
 
     pub(super) fn schedule_startup_outer_rect_retry(&mut self, cx: &mut Context<Self>) {
@@ -210,38 +208,6 @@ impl LibraryWindow {
                 settings_menu_focus,
             )
         });
-        let confirmation_focus_scope = cx.focus_handle();
-        let confirmation_action_focus = cx.focus_handle();
-        let confirmation_cancel_focus = cx.focus_handle();
-        let confirmation_close_focus = cx.focus_handle();
-        let about_focus_scope = cx.focus_handle();
-        let about_title_close_focus = cx.focus_handle();
-        let about_github_focus = cx.focus_handle();
-        let about_latest_focus = cx.focus_handle();
-        let about_close_focus = cx.focus_handle();
-        let viewport = window.viewport_size();
-        let dialogs = cx.new(|_| {
-            library_dialogs::LibraryDialogs::new(
-                library_dialogs::LibraryDialogsInput {
-                    language: app_settings.ui_language,
-                    confirmation: None,
-                    about_open: false,
-                    viewport_width: viewport.width / px(1.),
-                    viewport_height: viewport.height / px(1.),
-                },
-                library_dialogs::LibraryDialogsFocus {
-                    confirmation_focus_scope: confirmation_focus_scope.clone(),
-                    confirmation_action_focus: confirmation_action_focus.clone(),
-                    confirmation_cancel_focus: confirmation_cancel_focus.clone(),
-                    confirmation_close_focus: confirmation_close_focus.clone(),
-                    about_focus_scope: about_focus_scope.clone(),
-                    about_title_close_focus: about_title_close_focus.clone(),
-                    about_github_focus: about_github_focus.clone(),
-                    about_latest_focus: about_latest_focus.clone(),
-                    about_close_focus: about_close_focus.clone(),
-                },
-            )
-        });
         let left_pane_resize = cx.new(|_| ResizableState::default());
         let divider_click_start = Rc::new(Cell::new(None));
         let _left_pane_subscription = cx.subscribe(
@@ -329,20 +295,8 @@ impl LibraryWindow {
             presentation_snapshot: None,
             left_pane_resize,
             tabs,
-            dialogs,
-            dialogs_subscription: None,
             divider_click_start,
             focus,
-            confirmation_focus_scope,
-            confirmation_action_focus,
-            confirmation_cancel_focus,
-            confirmation_close_focus,
-            about_dialog_open: false,
-            about_focus_scope,
-            about_title_close_focus,
-            about_github_focus,
-            about_latest_focus,
-            about_close_focus,
             thumbnail_store: LibraryThumbnailStore::default(),
             added_history_store: AddedHistoryStore::load(),
             added_history_entries: Vec::new(),
@@ -388,11 +342,8 @@ impl LibraryWindow {
             observed_status: String::new(),
             status_notification_task: None,
             pending_confirmation: None,
-            confirmation_choice: LibraryConfirmationChoice::Confirm,
-            confirmation_keys: Default::default(),
             _window_activation: cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
-                    this.confirmation_keys = Default::default();
                     this.suspend_preview_for_window(cx);
                 }
             }),
@@ -403,9 +354,6 @@ impl LibraryWindow {
             }),
             settings_panel: None,
             pending_settings_panel_reload: None,
-            rename_dialog: None,
-            properties_dialog: None,
-            group_dialog: None,
             columns: 4,
             grid_available_width: 0.0,
             grid_scrollbar_visible: false,
@@ -438,6 +386,9 @@ impl LibraryWindow {
             &grid_entity,
             window,
             |this, _, event: &library_grid_entity::LibraryGridEvent, _, cx| {
+                if this.confirmation_blocks_library_input() {
+                    return;
+                }
                 match event {
                     library_grid_entity::LibraryGridEvent::Select {
                         id,
@@ -490,88 +441,76 @@ impl LibraryWindow {
                 }
             },
         ));
-        let dialogs_entity = this.dialogs.clone();
-        this.dialogs_subscription = Some(cx.subscribe_in(
-            &dialogs_entity,
-            window,
-            |this, _, event: &library_dialogs::LibraryDialogsEvent, window, cx| match event {
-                library_dialogs::LibraryDialogsEvent::Confirm => {
-                    this.confirm_pending_action(window, cx)
-                }
-                library_dialogs::LibraryDialogsEvent::DiscardAddedHistory => {
-                    this.discard_added_history_and_close(window, cx)
-                }
-                library_dialogs::LibraryDialogsEvent::CancelConfirmation => {
-                    this.cancel_pending_confirmation(window, cx)
-                }
-                library_dialogs::LibraryDialogsEvent::CloseAbout => this.close_about(window, cx),
-            },
-        ));
         let tree_entity = this.tree_entity.clone();
         this.tree_entity_subscription = Some(cx.subscribe_in(
             &tree_entity,
             window,
-            |this, _, event: &library_tree::LibraryTreeEvent, _, cx| match event {
-                library_tree::LibraryTreeEvent::AddFavoriteDirectory => {
-                    let path = this.model.root.clone();
-                    this.model.pin_directory(&path);
-                    cx.notify();
+            |this, _, event: &library_tree::LibraryTreeEvent, window, cx| {
+                if this.confirmation_blocks_library_input() {
+                    return;
                 }
-                library_tree::LibraryTreeEvent::Toggle(path) => {
-                    this.tree.toggle(path);
-                    cx.notify();
-                }
-                library_tree::LibraryTreeEvent::CancelPendingNavigation => {
-                    this.tree.cancel_pending_navigation();
-                    cx.notify();
-                }
-                library_tree::LibraryTreeEvent::Navigate(path) => {
-                    this.tree.request_navigation(path.clone());
-                    cx.notify();
-                }
-                library_tree::LibraryTreeEvent::ToggleRegistration(path) => {
-                    let registered = this.model.session.favorite_dirs.iter().any(|favorite| {
-                        crate::util::path_eq::paths_equivalent_for_selection(
-                            Path::new(favorite),
-                            path,
-                        )
-                    });
-                    if registered {
-                        this.unregister_directory(path, cx);
-                    } else {
-                        this.model.pin_directory(path);
+                match event {
+                    library_tree::LibraryTreeEvent::AddFavoriteDirectory => {
+                        let path = this.model.root.clone();
+                        this.model.pin_directory(&path);
                         cx.notify();
                     }
+                    library_tree::LibraryTreeEvent::Toggle(path) => {
+                        this.tree.toggle(path);
+                        cx.notify();
+                    }
+                    library_tree::LibraryTreeEvent::CancelPendingNavigation => {
+                        this.tree.cancel_pending_navigation();
+                        cx.notify();
+                    }
+                    library_tree::LibraryTreeEvent::Navigate(path) => {
+                        this.tree.request_navigation(path.clone());
+                        cx.notify();
+                    }
+                    library_tree::LibraryTreeEvent::ToggleRegistration(path) => {
+                        let registered = this.model.session.favorite_dirs.iter().any(|favorite| {
+                            crate::util::path_eq::paths_equivalent_for_selection(
+                                Path::new(favorite),
+                                path,
+                            )
+                        });
+                        if registered {
+                            this.unregister_directory(path, window, cx);
+                        } else {
+                            this.model.pin_directory(path);
+                            cx.notify();
+                        }
+                    }
+                    library_tree::LibraryTreeEvent::OpenExplorer(path) => {
+                        this.launch_shell_action(
+                            file_actions::ShellAction::Explorer,
+                            path.clone(),
+                            "Explorer",
+                            cx,
+                        );
+                    }
+                    library_tree::LibraryTreeEvent::OpenFavoriteDirectory(path) => {
+                        this.history_back.clear();
+                        this.history_forward.clear();
+                        let restore = LibraryNavigationEntry {
+                            directory: path.clone(),
+                            selected_path: None,
+                            scroll_y: 0.0,
+                        };
+                        this.scan_with_restore(path.clone(), Some(restore), cx);
+                    }
+                    library_tree::LibraryTreeEvent::OpenFavoriteExplorer(path) => {
+                        this.open_favorite_in_explorer(path, cx);
+                    }
+                    library_tree::LibraryTreeEvent::UnregisterFavoriteDirectory(path) => {
+                        this.unregister_directory(path, window, cx);
+                    }
+                    library_tree::LibraryTreeEvent::ReorderFavoriteDirectory {
+                        source,
+                        destination,
+                        after,
+                    } => this.reorder_favorite_directory_paths(source, destination, *after, cx),
                 }
-                library_tree::LibraryTreeEvent::OpenExplorer(path) => {
-                    this.launch_shell_action(
-                        file_actions::ShellAction::Explorer,
-                        path.clone(),
-                        "Explorer",
-                        cx,
-                    );
-                }
-                library_tree::LibraryTreeEvent::OpenFavoriteDirectory(path) => {
-                    this.history_back.clear();
-                    this.history_forward.clear();
-                    let restore = LibraryNavigationEntry {
-                        directory: path.clone(),
-                        selected_path: None,
-                        scroll_y: 0.0,
-                    };
-                    this.scan_with_restore(path.clone(), Some(restore), cx);
-                }
-                library_tree::LibraryTreeEvent::OpenFavoriteExplorer(path) => {
-                    this.open_favorite_in_explorer(path, cx);
-                }
-                library_tree::LibraryTreeEvent::UnregisterFavoriteDirectory(path) => {
-                    this.unregister_directory(path, cx);
-                }
-                library_tree::LibraryTreeEvent::ReorderFavoriteDirectory {
-                    source,
-                    destination,
-                    after,
-                } => this.reorder_favorite_directory_paths(source, destination, *after, cx),
             },
         ));
         let history_entity = this.history_entity.clone();
@@ -580,14 +519,18 @@ impl LibraryWindow {
             window,
             |this, _, event: &library_history_entity::LibraryHistoryEvent, window, cx| match event {
                 library_history_entity::LibraryHistoryEvent::SwitchView(view) => {
-                    if this.model.session.history_view != *view {
+                    if !this.confirmation_blocks_library_input()
+                        && this.model.session.history_view != *view
+                    {
                         this.model.switch_history_view(*view);
                         this.history_demand_key = None;
                         cx.notify();
                     }
                 }
                 library_history_entity::LibraryHistoryEvent::OpenPath(path) => {
-                    this.open_history_path(path.clone(), window, cx);
+                    if !this.confirmation_blocks_library_input() {
+                        this.open_history_path(path.clone(), window, cx);
+                    }
                 }
                 library_history_entity::LibraryHistoryEvent::Scrolled => {
                     this.schedule_history_reconcile(
@@ -616,9 +559,14 @@ impl LibraryWindow {
         this.filter_entity_subscription = Some(cx.subscribe_in(
             &filter_entity,
             window,
-            |this, _, event: &library_filter::LibraryFilterEvent, _, cx| match event {
-                library_filter::LibraryFilterEvent::SetScope(scope) => {
-                    this.set_scope(scope.clone(), cx);
+            |this, _, event: &library_filter::LibraryFilterEvent, _, cx| {
+                if this.confirmation_blocks_library_input() {
+                    return;
+                }
+                match event {
+                    library_filter::LibraryFilterEvent::SetScope(scope) => {
+                        this.set_scope(scope.clone(), cx);
+                    }
                 }
             },
         ));
@@ -626,42 +574,57 @@ impl LibraryWindow {
         this.toolbar_entity_subscription = Some(cx.subscribe_in(
             &toolbar_entity,
             window,
-            |this, _, event: &library_toolbar::LibraryToolbarEvent, window, cx| match event {
-                library_toolbar::LibraryToolbarEvent::OpenSettings => {
-                    this.open_settings(window, cx)
+            |this, _, event: &library_toolbar::LibraryToolbarEvent, window, cx| {
+                if this.confirmation_blocks_library_input() {
+                    return;
                 }
-                library_toolbar::LibraryToolbarEvent::ToggleLanguage => this.toggle_language(cx),
-                library_toolbar::LibraryToolbarEvent::OpenAbout => this.open_about(window, cx),
-                library_toolbar::LibraryToolbarEvent::SelectSortKey(key) => {
-                    this.select_sort_key(key.clone(), cx)
-                }
-                library_toolbar::LibraryToolbarEvent::ToggleLeftPane => {
-                    this.model.change_left_pane_visibility();
-                    cx.notify();
-                }
-                library_toolbar::LibraryToolbarEvent::CycleHud => this.cycle_hud_mode(cx),
-                library_toolbar::LibraryToolbarEvent::NavigateBack => this.navigate_backward(cx),
-                library_toolbar::LibraryToolbarEvent::NavigateForward => this.navigate_forward(cx),
-                library_toolbar::LibraryToolbarEvent::NavigateParent => this.navigate_parent(cx),
-                library_toolbar::LibraryToolbarEvent::Reload => this.reload_library_and_tree(cx),
-                library_toolbar::LibraryToolbarEvent::SetViewerOpenMode(mode) => {
-                    this.set_viewer_open_mode(*mode, cx)
-                }
-                library_toolbar::LibraryToolbarEvent::RunExternalTool(index) => {
-                    this.run_external_tool_for_selection(*index, cx);
-                }
-                library_toolbar::LibraryToolbarEvent::ReverseSort => this.reverse_sort(cx),
-                library_toolbar::LibraryToolbarEvent::ClearKeyword => {
-                    this.clear_library_keyword_from_toolbar(window, cx)
-                }
-                library_toolbar::LibraryToolbarEvent::NavigateDirectory(path) => {
-                    this.navigate_directory(path.clone(), cx)
-                }
-                library_toolbar::LibraryToolbarEvent::ClearScope => {
-                    this.set_scope(LibraryScope::Any, cx)
-                }
-                library_toolbar::LibraryToolbarEvent::BeginPathEdit => {
-                    this.begin_path_edit(window, cx)
+                match event {
+                    library_toolbar::LibraryToolbarEvent::OpenSettings => {
+                        this.open_settings(window, cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::ToggleLanguage => {
+                        this.toggle_language(cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::OpenAbout => this.open_about(window, cx),
+                    library_toolbar::LibraryToolbarEvent::SelectSortKey(key) => {
+                        this.select_sort_key(key.clone(), cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::ToggleLeftPane => {
+                        this.model.change_left_pane_visibility();
+                        cx.notify();
+                    }
+                    library_toolbar::LibraryToolbarEvent::CycleHud => this.cycle_hud_mode(cx),
+                    library_toolbar::LibraryToolbarEvent::NavigateBack => {
+                        this.navigate_backward(cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::NavigateForward => {
+                        this.navigate_forward(cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::NavigateParent => {
+                        this.navigate_parent(cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::Reload => {
+                        this.reload_library_and_tree(cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::SetViewerOpenMode(mode) => {
+                        this.set_viewer_open_mode(*mode, cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::RunExternalTool(index) => {
+                        this.run_external_tool_for_selection(*index, cx);
+                    }
+                    library_toolbar::LibraryToolbarEvent::ReverseSort => this.reverse_sort(cx),
+                    library_toolbar::LibraryToolbarEvent::ClearKeyword => {
+                        this.clear_library_keyword_from_toolbar(window, cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::NavigateDirectory(path) => {
+                        this.navigate_directory(path.clone(), cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::ClearScope => {
+                        this.set_scope(LibraryScope::Any, cx)
+                    }
+                    library_toolbar::LibraryToolbarEvent::BeginPathEdit => {
+                        this.begin_path_edit(window, cx)
+                    }
                 }
             },
         ));
@@ -733,17 +696,15 @@ impl LibraryWindow {
     }
 
     fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.save_settings_before_close(window, cx) {
+        if self.confirmation_blocks_library_input() || window.has_active_dialog(cx) {
             return false;
         }
-        if self.pending_confirmation.is_some() {
+        if !self.save_settings_before_close(window, cx) {
             return false;
         }
         if self.added_history_save_failed && !self.added_history_save_running {
             if self.added_history_store.has_pending_save() {
-                self.pending_confirmation = Some(LibraryConfirmation::AddedHistorySaveFailed);
-                self.confirmation_choice = LibraryConfirmationChoice::Confirm;
-                cx.notify();
+                self.open_library_confirmation(LibraryConfirmation::AddedHistorySaveFailed, cx);
                 return false;
             }
             self.added_history_save_failed = false;

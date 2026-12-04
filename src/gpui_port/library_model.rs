@@ -10,9 +10,10 @@
 //! we call the same scanner and persistent stores as the original UI.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -133,6 +134,9 @@ pub struct LibraryModel {
     visible_revision: u64,
     visible_index_by_id: HashMap<BookId, usize>,
     pub previous_navigation_books: Vec<PathBuf>,
+    pub(crate) navigation_snapshot: NavigationSnapshotReader,
+    navigation_resume: bool,
+    navigation_policy_revision: u64,
     navigation_thumbnail_failures: HashSet<BookId>,
     thumbnail_state_ids: HashSet<BookId>,
     pub selected: HashSet<BookId>,
@@ -208,6 +212,9 @@ impl LibraryModel {
             visible_revision: 0,
             visible_index_by_id: HashMap::new(),
             previous_navigation_books: Vec::new(),
+            navigation_snapshot: Arc::default(),
+            navigation_resume: false,
+            navigation_policy_revision: 0,
             navigation_thumbnail_failures: HashSet::new(),
             thumbnail_state_ids: HashSet::new(),
             selected: HashSet::new(),
@@ -239,6 +246,7 @@ impl LibraryModel {
     }
 
     pub fn begin_directory_load(&mut self, root: PathBuf) {
+        self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
         self.previous_navigation_books = self.navigation_books();
         self.root = root.clone();
         self.entries.clear();
@@ -258,6 +266,7 @@ impl LibraryModel {
         self.session.last_dir = Some(root.to_string_lossy().into_owned());
         self.session.selected_path = None;
         self.scan_generation = 0;
+        self.publish_navigation_snapshot();
     }
 
     pub(crate) fn static_page_map_memo_epoch(&self) -> u64 {
@@ -345,6 +354,7 @@ impl LibraryModel {
         if self.keyword == keyword {
             return;
         }
+        self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
         self.query = LibraryQuery::parse(&keyword);
         self.keyword = keyword;
         self.session.filter_text = self.keyword.clone();
@@ -352,6 +362,9 @@ impl LibraryModel {
     }
 
     pub fn clear_filter_and_scope(&mut self) {
+        if !self.keyword.is_empty() || self.scope != LibraryScope::Any {
+            self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
+        }
         self.query = LibraryQuery::parse("");
         self.keyword.clear();
         self.session.filter_text.clear();
@@ -361,6 +374,9 @@ impl LibraryModel {
     }
 
     pub fn set_sort(&mut self, key: SortKey, order: SortOrder) {
+        if self.sort_key != key || self.sort_order != order {
+            self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
+        }
         self.sort_key = key;
         self.sort_order = order;
         self.session.sort_key = crate::session::sort_key_to_str(&self.sort_key).to_owned();
@@ -369,6 +385,15 @@ impl LibraryModel {
     }
 
     pub fn set_favorites_only(&mut self, enabled: bool) {
+        if self.scope
+            != if enabled {
+                LibraryScope::Favorites
+            } else {
+                LibraryScope::Any
+            }
+        {
+            self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
+        }
         self.favorites_only = enabled;
         self.scope = if enabled {
             LibraryScope::Favorites
@@ -379,6 +404,9 @@ impl LibraryModel {
     }
 
     pub fn set_scope(&mut self, scope: LibraryScope) {
+        if self.scope != scope {
+            self.navigation_policy_revision = self.navigation_policy_revision.wrapping_add(1);
+        }
         self.favorites_only = scope == LibraryScope::Favorites;
         self.scope = scope;
         self.rebuild_visible();
@@ -542,8 +570,7 @@ impl LibraryModel {
         self.rebuild_filter_counts();
     }
 
-    pub(crate) fn remove_book_settings(&mut self, path: &Path) {
-        let settings_path = book_settings_path_ref(path);
+    pub(crate) fn remove_book_settings_at_exact_path(&mut self, settings_path: &Path) {
         let old_cover = self.book_settings.get(settings_path).cover_setting;
         let old_reading = self.book_settings.get(settings_path).reading_state;
         self.book_settings.remove_path_from_memory(settings_path);
@@ -674,13 +701,13 @@ impl LibraryModel {
             .retain(|id| !removed_ids.contains(id));
 
         self.visible.clear();
-        self.rebuild_visible();
-        let new_navigation_books = self.navigation_books();
+        let new_navigation_books = self.rebuild_visible_inner(true);
         self.previous_navigation_books = if old_navigation_books == new_navigation_books {
             previous_navigation_books
         } else {
             old_navigation_books
         };
+        self.publish_navigation_order(new_navigation_books);
         true
     }
 
@@ -741,13 +768,13 @@ impl LibraryModel {
         self.entries.push(rebuilt_entry);
         self.entries_revision = self.entries_revision.wrapping_add(1);
         self.visible.clear();
-        self.rebuild_visible();
-        let new_navigation_books = self.navigation_books();
+        let new_navigation_books = self.rebuild_visible_inner(true);
         self.previous_navigation_books = if old_navigation_books == new_navigation_books {
             previous_navigation_books
         } else {
             old_navigation_books
         };
+        self.publish_navigation_order(new_navigation_books);
     }
 
     pub(crate) fn entries_revision(&self) -> u64 {
@@ -831,21 +858,19 @@ impl LibraryModel {
         }
     }
 
-    pub fn unpin_directory(&mut self, path: &Path) {
-        let target_key = crate::util::path_eq::normalize_path_for_selection(path);
-        let old_count = self.session.favorite_dirs.len();
-        self.session.favorite_dirs.retain(|favorite| {
-            crate::util::path_eq::normalize_path_for_selection(Path::new(favorite)) != target_key
-        });
-        let removed_count = old_count - self.session.favorite_dirs.len();
-        if removed_count > 0 {
-            tracing::info!(
-                path = %path.display(),
-                removed_count,
-                "library.folder_registration.removed"
-            );
-            self.persist_session();
-        }
+    pub fn unpin_directory(&mut self, registration: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.session
+                .favorite_dirs
+                .iter()
+                .filter(|path| *path == registration)
+                .count()
+                == 1,
+            "Directory registration changed"
+        );
+        self.session.favorite_dirs = SessionState::remove_directory_registration(registration)?;
+        tracing::info!(path = registration, "library.folder_registration.removed");
+        Ok(())
     }
 
     pub fn record_book_open(&mut self, path: &Path) {
@@ -886,6 +911,11 @@ impl LibraryModel {
     }
 
     fn rebuild_visible_with_membership(&mut self, rebuild_membership: bool) {
+        let books = self.rebuild_visible_inner(rebuild_membership);
+        self.publish_navigation_order(books);
+    }
+
+    fn rebuild_visible_inner(&mut self, rebuild_membership: bool) -> Vec<PathBuf> {
         self.rebuild_filter_counts();
         self.visible_revision = self.visible_revision.wrapping_add(1);
         let old_navigation_books = self.navigation_books();
@@ -954,6 +984,7 @@ impl LibraryModel {
         if old_navigation_books != new_navigation_books {
             self.previous_navigation_books = old_navigation_books;
         }
+        new_navigation_books
     }
 
     fn rebuild_filter_counts(&mut self) {
@@ -1095,6 +1126,7 @@ impl LibraryModel {
         if old_navigation_books != new_navigation_books {
             self.previous_navigation_books = old_navigation_books;
         }
+        self.publish_navigation_order(new_navigation_books);
     }
 
     pub fn clear_navigation_thumbnail_failures(&mut self) {
@@ -1108,6 +1140,7 @@ impl LibraryModel {
         if old_navigation_books != new_navigation_books {
             self.previous_navigation_books = old_navigation_books;
         }
+        self.publish_navigation_order(new_navigation_books);
     }
 
     pub fn visible_entry(&self, at: usize) -> Option<&LibraryEntry> {
@@ -1459,34 +1492,6 @@ impl LibraryModel {
         self.mark_selection_changed();
     }
 
-    /// Resolve the next/previous book from the complete sorted Library order.
-    pub fn adjacent_book(&self, current_path: &Path, step: isize) -> Option<PathBuf> {
-        let (previous, next) = self.adjacent_books(current_path);
-        if step > 0 { next } else { previous }
-    }
-
-    pub fn adjacent_books(&self, current_path: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-        let (books, anchor_index, current_present) = self.navigation_order_for(current_path);
-        crate::util::book_nav::available_adjacent_paths(
-            &books,
-            current_path,
-            current_present,
-            anchor_index,
-        )
-    }
-
-    /// Return SPAD neighbors around the book that will be opened after deleting
-    /// `current_path`. The caller uses the same filtered/sorted order used for
-    /// navigation, with the deleted book removed before resolving neighbors.
-    pub fn adjacent_books_after_removing(
-        &self,
-        current_path: &Path,
-        target_path: &Path,
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
-        let (books, _, _) = self.navigation_order_for(current_path);
-        Self::adjacent_books_after_removing_from_order(&books, current_path, target_path)
-    }
-
     /// Resolve DeleteAndNext from the same snapshot policy as Original: use the
     /// current sorted order when it still contains the current book, otherwise
     /// rebuild the supported-book order from the current directory.
@@ -1531,43 +1536,42 @@ impl LibraryModel {
         )
     }
 
-    fn navigation_order_for(&self, current_path: &Path) -> (Vec<PathBuf>, usize, bool) {
-        let current_books = self.navigation_books();
-        let current_position = current_books.iter().position(|path| {
-            crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-        });
-        if current_books.is_empty() {
-            let books = crate::util::book_nav::list_supported_navigation_books_in_dir(current_path);
-            let anchor_index = books
-                .iter()
-                .position(|path| {
-                    crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-                })
-                .unwrap_or(0);
-            let current_present = books.get(anchor_index).is_some_and(|path| {
-                crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-            });
-            (books, anchor_index, current_present)
-        } else if let Some(index) = current_position {
-            (current_books, index, true)
-        } else if let Some(index) = self.previous_navigation_books.iter().position(|path| {
-            crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-        }) {
-            let index = index.min(current_books.len());
-            (current_books, index, false)
-        } else {
-            let books = crate::util::book_nav::list_supported_navigation_books_in_dir(current_path);
-            let anchor_index = books
-                .iter()
-                .position(|path| {
-                    crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-                })
-                .unwrap_or(0);
-            let current_present = books.get(anchor_index).is_some_and(|path| {
-                crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
-            });
-            (books, anchor_index, current_present)
+    pub(crate) fn set_navigation_resume(&mut self, resume: bool) {
+        self.navigation_resume = resume;
+        self.publish_navigation_snapshot();
+    }
+
+    pub(crate) fn publish_navigation_snapshot(&self) {
+        self.publish_navigation_order(self.navigation_books());
+    }
+
+    fn publish_navigation_order(&self, books: Vec<PathBuf>) {
+        let favorites = self.favorites.normalized_paths_snapshot();
+        let published = self
+            .navigation_snapshot
+            .read()
+            .expect("navigation snapshot lock")
+            .clone();
+        if published.policy_revision == self.navigation_policy_revision
+            && published.books == books
+            && published.previous_books == self.previous_navigation_books
+            && published.favorites == favorites
+            && published.resume == self.navigation_resume
+        {
+            return;
         }
+        let snapshot = Arc::new(NavigationSnapshot {
+            revision: published.revision.wrapping_add(1),
+            policy_revision: self.navigation_policy_revision,
+            books,
+            previous_books: self.previous_navigation_books.clone(),
+            favorites,
+            resume: self.navigation_resume,
+        });
+        *self
+            .navigation_snapshot
+            .write()
+            .expect("navigation snapshot lock") = snapshot;
     }
 
     pub fn reading_state(&self, path: &Path) -> ReadingState {
@@ -1589,5 +1593,45 @@ impl LibraryModel {
 
     fn persist_session(&self) {
         self.session.save_library_fields();
+    }
+}
+
+pub(crate) type NavigationSnapshotReader = Arc<RwLock<Arc<NavigationSnapshot>>>;
+
+#[derive(Default)]
+pub(crate) struct NavigationSnapshot {
+    pub revision: u64,
+    policy_revision: u64,
+    books: Vec<PathBuf>,
+    previous_books: Vec<PathBuf>,
+    pub favorites: HashSet<String>,
+    pub resume: bool,
+}
+
+impl NavigationSnapshot {
+    pub fn adjacent_books(&self, current_path: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+        let (books, anchor_index, current_present) = self.navigation_order_for(current_path);
+        crate::util::book_nav::available_adjacent_paths_at(&books, current_present, anchor_index)
+    }
+
+    fn navigation_order_for(&self, current_path: &Path) -> (Cow<'_, [PathBuf]>, usize, bool) {
+        let matches_current = |path: &PathBuf| {
+            crate::util::path_eq::paths_equivalent_for_selection(path, current_path)
+        };
+        if let Some(index) = self.books.iter().position(matches_current) {
+            return (Cow::Borrowed(&self.books), index, true);
+        }
+        if !self.books.is_empty()
+            && let Some(index) = self.previous_books.iter().position(matches_current)
+        {
+            return (
+                Cow::Borrowed(&self.books),
+                index.min(self.books.len()),
+                false,
+            );
+        }
+        let books = crate::util::book_nav::list_supported_navigation_books_in_dir(current_path);
+        let index = books.iter().position(matches_current);
+        (Cow::Owned(books), index.unwrap_or(0), index.is_some())
     }
 }

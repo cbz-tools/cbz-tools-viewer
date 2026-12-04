@@ -95,17 +95,6 @@ pub(super) fn normalized_history_path(path: &Path, stored_key: &str) -> String {
     }
 }
 
-pub(super) fn modal_input_blocked(
-    confirmation: bool,
-    settings: bool,
-    rename: bool,
-    properties: bool,
-    group: bool,
-    about: bool,
-) -> bool {
-    confirmation || settings || rename || properties || group || about
-}
-
 // Current visible demand for stale-result matching. Worker generations and
 // result-wait ownership live in `ThumbTaskKey`/`outstanding_display_task_keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -413,7 +413,8 @@ impl LibraryGrid {
                                 .upgrade()
                             .map(|entity| {
                                     entity.read_with(cx, |this, _| {
-                                        this.model.visible_revision() == visible_revision
+                                        !this.has_modal_input_blocker()
+                                            && this.model.visible_revision() == visible_revision
                                             && this.model.selection_revision()
                                                 == selection_revision
                                             && drag_id.as_ref().is_some_and(|id| {
@@ -424,7 +425,7 @@ impl LibraryGrid {
                                     })
                                 })
                                 .unwrap_or(false);
-                            if !is_current {
+                            if !is_current || window.has_active_dialog(cx) {
                                 return cx.new(|_| DragPreview(String::new()));
                             }
                             #[cfg(windows)]
@@ -448,7 +449,8 @@ impl LibraryGrid {
                                 .upgrade()
                             .map(|entity| {
                                     entity.read_with(cx, |this, _| {
-                                        this.model.visible_revision() == visible_revision
+                                        !this.has_modal_input_blocker()
+                                            && this.model.visible_revision() == visible_revision
                                             && this.model.selection_revision()
                                                 == selection_revision
                                             && payload_id.as_ref().is_some_and(|id| {
@@ -980,11 +982,7 @@ impl LibraryWindow {
             return input.clone();
         }
         let visible = self.model.visible_count();
-        let drag_allowed = self.pending_confirmation.is_none()
-            && self.settings_panel.is_none()
-            && self.rename_dialog.is_none()
-            && self.properties_dialog.is_none()
-            && self.group_dialog.is_none();
+        let drag_allowed = !self.has_modal_input_blocker();
         let selected_archives = drag_allowed.then(|| self.selected_archive_paths());
         self.grid_input_signature = Some(signature);
         let presentation = self
@@ -1028,11 +1026,7 @@ impl LibraryWindow {
         self.model.selection_revision().hash(&mut hasher);
         self.model.cover_settings_revision().hash(&mut hasher);
         self.model.display_metadata_revision().hash(&mut hasher);
-        let drag_allowed = self.pending_confirmation.is_none()
-            && self.settings_panel.is_none()
-            && self.rename_dialog.is_none()
-            && self.properties_dialog.is_none()
-            && self.group_dialog.is_none();
+        let drag_allowed = !self.has_modal_input_blocker();
         drag_allowed.hash(&mut hasher);
         self.model.primary.hash(&mut hasher);
         self.thumbnail_store

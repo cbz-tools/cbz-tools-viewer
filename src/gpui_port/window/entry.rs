@@ -7,14 +7,17 @@ pub fn run(launch: LaunchOptions) -> Result<()> {
             .startup_select_path
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Viewer launch requires a positional path"))?;
-        let settings = SettingsStore::load();
         let resources = detect_pc_resources();
         let app_settings_revision = AppSettings::settings_file_revision();
         let app = AppSettings::load_with_resources(&resources);
+        let open_book = crate::gpui_port::book_access::OpenBook::acquire(&path)
+            .map_err(|error| anyhow::anyhow!("{}", error.feedback(app.ui_language, &path)))?;
+        let settings = SettingsStore::load();
         let book_settings = settings.get(&path);
         let performance_settings = crate::infra::resolve_performance_settings(&app, &resources);
         let document = ViewerDocument::open(
             path.clone(),
+            open_book,
             book_settings,
             ViewerDocumentOpenOptions {
                 direction_default: app.reading_direction,
@@ -43,7 +46,6 @@ pub fn run(launch: LaunchOptions) -> Result<()> {
         .with_assets(crate::gpui_port::assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            crate::gpui_port::components::init_confirmation_keybindings(cx);
             init_library_keybindings(cx);
             viewer::init_keybindings(cx);
             crate::gpui_port::configure_source_theme(cx);

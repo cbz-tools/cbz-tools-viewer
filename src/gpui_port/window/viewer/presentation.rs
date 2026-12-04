@@ -52,14 +52,6 @@ impl ViewerWindow {
         );
         let toolbar_input = self.toolbar_presentation_input(&display_path, fullscreen, language);
 
-        let dialogs_input = self.dialogs_input(&display_path, language, window);
-        self.dialogs.update(cx, |dialogs, cx| {
-            dialogs.update_input(dialogs_input.clone(), cx)
-        });
-        let viewer_focus = self.focus.clone();
-        self.dialogs.update(cx, |dialogs, cx| {
-            dialogs.sync_focus(window, &viewer_focus, &dialogs_input, cx)
-        });
         let help_input = self.help_input(fullscreen, retained_snapshot, retained_book_display);
         self.help_visible = help_input.visible;
         self.help
@@ -294,7 +286,7 @@ impl ViewerWindow {
             Some(SpreadMode::Spread) => tr(language, TextKey::DisplayModeSpread),
             None => "AUTO",
         };
-        let interaction_blocked = self.delete_book_dialog_open || self.page_range_dialog_open;
+        let interaction_blocked = self.delete_dialog.is_some();
         let (live_favorite_state, live_favorite_pending) =
             self.favorite_state_for_path(display_path);
         let favorite_state_for_ui = retained_favorite_state.unwrap_or(live_favorite_state);
@@ -460,36 +452,6 @@ impl ViewerWindow {
         (fullscreen, top_hover_end, viewport_height, overlay_visible)
     }
 
-    fn dialogs_input(
-        &self,
-        display_path: &Path,
-        language: UiLanguage,
-        window: &Window,
-    ) -> ViewerDialogsInput {
-        let delete_name = display_path
-            .file_stem()
-            .or_else(|| self.source.file_name())
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let delete_viewport_height = (window.viewport_size().height / px(1.) - 16.).max(0.);
-        ViewerDialogsInput {
-            delete_name,
-            delete_viewport_height,
-            delete_content_max_height: (delete_viewport_height - 160.).max(0.),
-            language,
-            delete_book_dialog_open: self.delete_book_dialog_open,
-            delete_book_choice: self.delete_book_choice,
-            page_range_dialog_open: self.page_range_dialog_open,
-            page_range_delete_choice: self.page_range_delete_choice,
-            delete_start: self.delete_start,
-            delete_end: self.delete_end,
-            page_range_rebuild_in_flight: self.page_range_rebuild_in_flight,
-            page_range_confirm_enabled: self.page_range_confirm_enabled(),
-            page_range_delete_error: self.page_range_delete_error.clone(),
-        }
-    }
-
     fn help_input(
         &self,
         fullscreen: bool,
@@ -521,8 +483,7 @@ impl ViewerWindow {
         ViewerHelpInput {
             visible: self.app_settings.viewer_show_operation_help
                 && !fullscreen
-                && !self.delete_book_dialog_open
-                && !self.page_range_dialog_open
+                && self.delete_dialog.is_none()
                 && (retained_book_display
                     || (!self.pending_placeholder_visible && !pending_target_has_error))
                 && has_visible_content,

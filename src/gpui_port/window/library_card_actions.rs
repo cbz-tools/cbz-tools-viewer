@@ -8,6 +8,9 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
         let Some(at) = self.visible_grid_index_for_id(id, visible_revision) else {
             return;
         };
@@ -38,7 +41,7 @@ impl LibraryWindow {
             CardAction::Explorer => self.reveal_path(path, cx),
             CardAction::ResetBookSettings => {
                 let indices = self.model.context_target_indices(at);
-                self.begin_reset_book_settings(indices, cx);
+                self.begin_reset_book_settings(indices, window, cx);
             }
         }
     }

@@ -96,6 +96,7 @@ pub(crate) fn apply_theme(name: &str, cx: &mut App) {
     };
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
+        theme.overlay = gpui_kit::rgba(0x00000066).into();
         theme.tokens.tab_active = theme.secondary_active.into();
         theme.tab_active_foreground = selected_foreground_for_theme(theme);
     });

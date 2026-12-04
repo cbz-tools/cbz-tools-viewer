@@ -27,7 +27,7 @@ impl ViewerWindow {
                             && (y <= top_hover_end
                                 || y >= height - VIEWER_FULLSCREEN_BOTTOM_REGION);
                         viewer.update(cx, |this, cx| {
-                            if !this.current_fullscreen {
+                            if !this.current_fullscreen || this.delete_dialog.is_some() {
                                 return;
                             }
                             let was_near = this.fullscreen_pointer_near_overlay;

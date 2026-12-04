@@ -12,6 +12,7 @@ Library が結果を決定する。
 
 IPCはnamed pipe上で`ViewerToLibrary`と`LibraryToViewer`を送受信する。
 通常の要求応答は`request_id`で相関し、通知は応答を待たずに送信する。
+接続ごとに FIFO で送信し、応答のある要求では受信を完了してから次のメッセージを送る。
 
 ---
 
@@ -29,7 +30,8 @@ IPCはnamed pipe上で`ViewerToLibrary`と`LibraryToViewer`を送受信する。
 
 Library が唯一の真実（Source of Truth）である。
 
-LibraryのUI entityが要求を処理し、本順序の解決、状態の更新、削除、読書履歴の反映を行う。
+Library の UI entity が状態の更新、削除、読書履歴の反映を行う。通常の本移動と隣接本は、
+LibraryModel が公開する読み取り専用の順序を使い、Library の pipe worker が解決する。
 
 ---
 
@@ -65,6 +67,7 @@ RequestViewerState {
 
 現在本の`ViewerBookState`を取得する。応答にはお気に入り・読書状態・開始ページが含まれ、
 利用可能な場合は画像フォルダ用の`ImageOrderSnapshot`も含まれる。
+Library は現在の要求パスに開始画像が一致する起動時の snapshot を優先し、利用できなければ現在の可視項目から組み立てる。整合する画像順序を作れないときは省略する。
 
 ---
 
@@ -98,10 +101,10 @@ ClearFilter {
 }
 ```
 
-`RequestFilterState`はLibraryのkeyword filterが有効かを問い合わせる。
-`ApplyFilterToken`はfilename tokenを使ってfilterを適用し、`ClearFilter`は解除する。
-Libraryがfilter stateを所有して更新し、適用・解除要求にはACKを返す。Viewerはfilter stateを所有せず、
-ACK後に`RequestFilterState`で状態を取り直す。
+Viewer はメニューを開くたびに `RequestFilterState` で Library の keyword filter が有効かを問い合わせる。
+`ApplyFilterToken { request_id, token }` と `ClearFilter { request_id }` は Library の keyword を適用・解除する。Library が検索入力とモデルを更新し、変更があれば可視一覧の再構築と本移動用 snapshot の公開を同期的に完了してから、`ApplyFilterTokenAck { request_id, active }` または `ClearFilterAck { request_id, active }` を返す。`active` はその操作の完了時点で Library モデルの keyword が空でないかを表す。既存の scope は維持される。同じ keyword の指定では既存の一覧と公開済み snapshot を再利用する。
+
+Viewer は保留中の操作と照合した成功 ACK の `active` で表示とメニューを更新する。ACK を契機とする追加照会は発生しない。エラーや ID・型の不一致から成功状態を反映することはない。Library からの自発的な状態配信や定期照会は行わない。ACK の範囲はメモリ上の反映までで、セッションのディスク書き込みは通常の保存経路で行う。
 
 ---
 
@@ -110,14 +113,18 @@ ACK後に`RequestFilterState`で状態を取り直す。
 ```text
 RequestNextBook {
     request_id: u64,
+    source: PathBuf,
+    navigation_generation: u64,
 }
 RequestPrevBook {
     request_id: u64,
+    source: PathBuf,
+    navigation_generation: u64,
 }
 ```
 
-pipe connectionが保持する現在本を基準に次本・前本を要求する。Libraryが移動先を決定し、
-`NavigateTo`または`NoMoreBooks`を返す。
+Viewer が現在の source と移動世代を渡す。Library が移動先を決定し、解決時の revision を含む
+`NavigateTo` または `NoMoreBooks` を返す。cursor と着地の扱いは Navigation Resolution を参照。
 
 Libraryの現在のvisible順からnavigation可能なArchiveとFolderBookを使う。FolderとImageFileは対象外。
 
@@ -138,12 +145,14 @@ IPC型・メッセージ形式は全kindで共通。
 `DeleteDialog`は削除確認を開く前のLibrary接続probe専用である。Libraryは隣接本検索、
 `SettingsStore`読込、`AdjacentBook`生成を行わず、同じ`request_id`と`kind`で
 `prev=None`、`next=None`の`AdjacentBooks`を返す。Viewerは同じrequest IDのpending probeに対し、
-kind、現在source、open generationが一致する応答でのみ確認ダイアログを開く。
+kind、現在source、open generationが一致する応答だけを処理する。Viewerは応答処理時と、
+遅延実行される確認ダイアログの表示直前に、対象が現在の本であることと、開いたときに記録した
+既知の`SourceRevision`がディスク上の対象と一致することを確認する。
 送信失敗、`Error`、不一致応答、切断、10秒timeout、source/generation変更、遅延応答の無効化では
 従来どおりダイアログを開かない。接続probeとpending管理は維持するが、probeやキャンセルはSPADを変更しない。
 
 `Spad`は通常SPAD用の隣接本を取得し、`BoundaryPreview`は境界プレビュー用の隣接本を取得する。
-これらでは利用可能なprev / nextを`AdjacentBook`で返す。確認確定後の`Delete` / `DeleteAndNext`、
+これらでは利用可能なprev / nextを`AdjacentBook`で返す。確認確定後の`DeleteOpenedBook`、
 削除後の移動先・SPAD候補の決定は別の要求経路であり、probeの応答には含めない。
 
 ---
@@ -151,24 +160,24 @@ kind、現在source、open generationが一致する応答でのみ確認ダイ�
 ### 削除
 
 ```text
-Delete {
+DeleteOpenedBook {
     request_id: u64,
     book_id: BookId,
-}
-
-DeleteAndNext {
-    request_id: u64,
-    book_id: BookId,
+    path: PathBuf,
+    owner_token: [u8; 16],
+    next_book: bool,
 }
 ```
 
-`book_id`で現在本を照合して削除を要求する。`Delete`は削除結果を返し、
-`DeleteAndNext`は削除後に次の利用可能な本（次がなければ前）への遷移情報も返す。
+`DeleteOpenedBook` は対象の `book_id`、`path`、実際の ViewerDocument の `owner_token`、`next_book` を渡す。Library は起動した子プロセスの PID に一致する pipe peer と、対象そのものの path・同一性・revision に結び付いた capability を照合し、要求元の実際の所有者だけを除外する。推測上の移動先で所有権を代用しない。別 Viewer の所有や gate 競合は `BookOpenInViewer` / `BookAccessBusy`、検証失敗は `InvalidRequest` / `FileNotFound`、ファイル操作失敗は `DeleteFailed` などで返す。
 
-Archive は file delete、
-FolderBook は directory delete とする。
+Archive はファイル、FolderBook はディレクトリを削除する。成功は `Deleted` を返す。
+ディレクトリ削除の一部が失敗したときは、保護した範囲で実際に消えたパスの設定を整理し、
+Viewer には `DeleteFailed` を返す。Library の一括削除でも、失敗前に消えたパスは設定整理の対象となる。
 
-成功時は`Deleted`、削除失敗時は`Error`を返す。
+#### 実際に開いている本の保護
+
+ViewerDocument は設定・カタログの読み込み前に Windows の共有 runtime にあるパスキー付き lease を取得し、本の入れ替え、破棄、または失敗した移動からの復元まで保持する。Standalone、SnapshotOnly、切断済み Viewer も対象。SPAD の準備は lease を取得しない。Library の削除は全対象の gate を先に取得し、ディレクトリでは配下の所有者も確認する。単独画像の削除では画像パスに加えて親フォルダを実際に開いた所有者を確認する。調整不能時は操作を拒否する。保護の範囲は同じ runtime とパスキーで協調するプロセス間。
 
 ---
 
@@ -178,13 +187,19 @@ FolderBook は directory delete とする。
 RebuildSelectedImagesAsCbzAndNext {
     request_id: u64,
     book_id: BookId,
+    path: PathBuf,
+    owner_token: [u8; 16],
+    expires_at_unix_ms: u64,
     delete_entries: Vec<String>,
 }
 ```
 
-現在のArchiveから指定entryを除いてCBZを再構築し、Libraryの順序に従う次の利用可能な本へ移動する。
-成功時は`NavigateTo`または`NoMoreBooks`、失敗時は`Error`を返す。
-設定が有効な場合、Libraryは再構築したCBZを別Viewerでも開く。
+`RebuildSelectedImagesAsCbzAndNext` は対象の `book_id`、`path`、`owner_token`、開始期限 `expires_at_unix_ms`、除外する `delete_entries` を渡す。Library UI 側で要求元と対象を照合し、入力・出力双方を保護してから、指定 entry を除いた CBZ を作成する。開始期限は処理を始められるかを判定するために使う。
+
+#### 旧設定の整理と書き戻し
+
+削除と再構築は、保護した対象パスと該当する配下から旧 Book Settings のキーを特定し、ファイル操作の結果に従って最新の保存内容へ cleanup をマージする。古い無関係な alias は探索対象外。ソースの世代と同一性を検証し、別の本や削除済みの本の設定を書き戻さない。
+一括削除では保存済みキーを字句上のパスで一度索引化し、保護した削除対象と配下だけを確認する。
 
 ---
 
@@ -194,6 +209,7 @@ RebuildSelectedImagesAsCbzAndNext {
 ReadingSessionFinished {
     request_id: u64,
     book_path: PathBuf,
+    source: Option<SourceIncarnation>,
     displayed_any_page: bool,
     reached_end: bool,
     resume_page: Option<usize>,
@@ -202,7 +218,8 @@ ReadingSessionFinished {
 ```
 
 Readerの表示・末尾到達・再開ページ・総ページ数をLibraryへ通知し、読書状態と再開位置の更新を依頼する。
-応答は`ReadingSessionFinishedAck`だが、これはLibrary側の処理応答であり、永続化成功の保証ではない。
+Library は source を持つ通知についてバックグラウンドでソースを検証して保存を試み、
+UI 側は設定を読み直して可視一覧を更新する。応答の `ReadingSessionFinishedAck` は永続化成功を保証しない。
 
 ---
 
@@ -224,16 +241,21 @@ BookNavigationLanded {
     generation: u64,
     path: PathBuf,
 }
+
+ShowBookDeletedInLibrary {
+    request_id: u64,
+}
 ```
 
-この3種はすべて応答を持たない。`SourceChanged`はバックグラウンド外部ツールが成功終了した後、
+この4種はすべて応答を持たない。`SourceChanged`はバックグラウンド外部ツールが成功終了した後、
 対象本の内容が変わった可能性を知らせる。Libraryは`path`の親が表示中rootと一致するとき、
 scan中なら更新を保留し、それ以外はcurrent-directory diff scanを行う。Standalone / Detached /
 SnapshotOnly Viewer、foreground tool、失敗時は送信しない。
 
 `CoverChanged`は現在本の表紙設定変更を知らせる。`BookNavigationLanded`は移動先を正常に開いた後、
 元の要求とopen attemptの相関ID（`request_id`、`target_request_id`、`open_attempt_id`、`generation`）と
-開いた`path`を送る。Libraryはpathを開いた履歴へ反映する。どちらもACKは返さない。
+開いた `path` を送る。Library は着地した本を履歴と選択へ反映する。
+`ShowBookDeletedInLibrary` は Viewer を閉じる経路で削除成功を Library に知らせる。
 
 `Closed`はViewerからの明示的close通知として型に残る予約メッセージで、通常のViewer closeでは送信しない。
 通常運用ではnamed pipeの切断をcloseとして扱う。`Closed`を受信したpipe threadは接続を終了する。
@@ -280,10 +302,12 @@ FavoriteToggleResponse {
 ```text
 ApplyFilterTokenAck {
     request_id: u64,
+    active: bool,
 }
 
 ClearFilterAck {
     request_id: u64,
+    active: bool,
 }
 
 FilterStateResponse {
@@ -292,7 +316,7 @@ FilterStateResponse {
 }
 ```
 
-Apply / Clear ACKは要求を処理したことを通知する。`FilterStateResponse`は現在filterが有効かを返す。
+Apply / Clear ACK の `active` は操作完了時の Library の keyword 状態を返す。`FilterStateResponse`は現在filterが有効かを返す。
 
 ---
 
@@ -313,6 +337,7 @@ Libraryが読書セッション完了通知を処理したことを応答する�
 ```text
 NavigateTo {
     request_id: u64,
+    revision: u64,
     path: PathBuf,
     book_state: ViewerBookState,
 }
@@ -328,15 +353,41 @@ Libraryが決定した移動先pathとその`ViewerBookState`を返す。対象�
 Deleted {
     request_id: u64,
     deleted_path: PathBuf,
+    settings_cleanup_error: Option<String>,
     next_path: Option<PathBuf>,
     next_book_state: Option<ViewerBookState>,
     spad_targets: Option<Box<DeleteAndNextSpadTargets>>,
 }
 ```
 
-削除したpathと、利用可能な場合は次のpathとその状態を返す。`Delete`では遷移先情報は空。
-`DeleteAndNext`では遷移先のSPAD用prev/next候補も返すことがある。旧Library応答との互換時は
+削除したパス、設定整理に失敗した場合の警告、利用可能な場合は次のパスとその状態を返す。
+`next_book: false` では遷移先情報は空。`next_book: true` では遷移先の SPAD 用 prev/next 候補も返すことがある。旧Library応答との互換時は
 `spad_targets`が空でもよい。
+
+Viewer は、本削除の `Deleted` / `Error` と再構築の `RebuildFinished` / `Error` を、
+`request_id`が保留中の操作と現在のダイアログの処理中要求に一致し、応答型がその操作に対応し、
+要求時の対象パスとopen generationが現在のViewerと一致する場合に限り受理する。
+`Deleted`では`deleted_path`も要求時の対象パスと一致する必要がある。
+本削除の成功通知は、有効な`Deleted`を受理したViewerが次の本を開く場合はViewerに表示する。
+閉じる場合は同じ`request_id`の一方向メッセージ`ShowBookDeletedInLibrary`を送り、
+Library側の接続は閉じる経路の`Deleted`を返した要求と照合して一度だけ表示を許可する。
+
+---
+
+### 再構築結果
+
+```text
+RebuildFinished {
+    request_id: u64,
+    outcome: RebuildOutcome,
+}
+```
+
+要求元や対象の初期照合で拒否した場合は `Error` を返す。`RebuildFinished` の `outcome` は以下の結果を持つ。
+
+- `OriginalIntact { message }` は操作の拒否、または元の対象が健在と確認された失敗。Viewer は開いている本を保持する。
+- `Committed { output, next, warning }` はディスク上の再構築が成立した結果。旧 ViewerDocument を退役させる。Library は旧設定の cleanup と再スキャンを行い、両方が成功した場合に利用可能な移動先を返し、設定が有効なら再構築先を別 Viewer で開く。新 Viewer の起動確認は子プロセスと pipe peer の確認であり、画像の表示完了は保証範囲外。commit 後の cleanup・scan・open の失敗は再構築前に戻ったことを意味しない。
+- `InspectDisk { message }` はディスク状態の確認が必要な結果。Viewer は再構築の再送を止める。応答の timeout・切断でも確定できない結果は再送せず、元のパスと出力を確認する。本削除の未確認結果も同一対象に対する再送を止める。遅れて届いた結果で打ち切った要求を完了させない。
 
 ---
 
@@ -361,6 +412,7 @@ AdjacentBooks {
 ```text
 NoMoreBooks {
     request_id: u64,
+    revision: u64,
 }
 ```
 
@@ -430,10 +482,13 @@ AdjacentBooksKind = DeleteDialog | BoundaryPreview | Spad
 ```text
 FileNotFound
 DeleteFailed
+BookOpenInViewer
+BookAccessBusy
+InvalidRequest
 Unknown
 ```
 
-これらはお気に入り更新、削除、またはページ再構築で送出される。現在の送出箇所はすべて
+これらはお気に入り更新、本削除、または再構築の初期照合で送出される。現在の送出箇所はすべて
 `retryable: false`であり、Viewerは要求を失敗として扱う。
 
 ### 予約済みcode
@@ -442,7 +497,6 @@ Unknown
 AccessDenied
 SnapshotUnavailable
 SnapshotPathMismatch
-InvalidRequest
 ```
 
 現在のLibrary handlerはこれらを送出しない。`SnapshotUnavailable`と`SnapshotPathMismatch`は
@@ -469,17 +523,13 @@ Viewer
 
 Viewer は移動先を決定しない。
 
-Libraryは現在のvisible順からnavigation可能なArchive / FolderBookを取り出し、
-navigation thumbnail failureとして記録された本を候補から外す。
-現在本がその順序にあればその位置を使う。現在本が見えなくなった場合、
-`previous_navigation_books`に保持した旧順序上の位置を新しいvisible順のanchorとして使う。
-旧順序にanchorがない場合、または候補順が空の場合は、現在pathのdirectoryから
-filesystem上の対応本を列挙してfallbackする。これはすべてLibrary内の解決であり、
-Viewerが順序を作ることはない。
+現在本が現在の順序にあればその位置を使う。現在の順序に本があり、現在本の位置を直前の順序で特定できる場合はその位置を anchor に使う。それ以外は同じディレクトリを filesystem から列挙する。利用可能な候補を確認し、候補の読書状態・再開ページ・既知のページ数には必要に応じてその場で読み込んだ `SettingsStore` を使う。filesystem と保存済み Book Settings は snapshot に含まれない。解決中に新しい snapshot が公開されていれば worker は新しい参照で解決し直す。
 
-`DeleteAndNext`は現在本がLibraryのnavigation orderに含まれる場合その順序を使い、
-含まれない場合はfilesystemからdirectory内の対応本を列挙する。削除後は次の利用可能な本を優先し、
-なければ前の本を選ぶ。
+- `RequestNextBook` / `RequestPrevBook` は要求の source と navigation generation を持ち、`NavigateTo` または `NoMoreBooks` に解決時の revision を含める。同じ接続・世代・revision の連続操作では直前に解決した候補を cursor に使う。revision や世代が変われば要求の source を使う。
+- Viewer は最後に開いた本、最新の移動要求、その revision の直近の有効候補、実際の open attempt を区別する。古い要求は有効な候補として記録できても、そのまま画面を切り替えない。最新要求が境界に達した場合は同じ revision の直近候補を使い、対応する open attempt が動作中なら維持する。新しい本が開けなければ保持していた本を復元し、読書追跡を再開する。失敗・キャンセルで世代が変わると以前の cursor は使われない。通常移動の履歴と Library の選択は有効な open attempt が着地した後の `BookNavigationLanded` で反映する。
+- `RequestAdjacentBooks` の `Spad` と `BoundaryPreview` は接続が保持する着地済みのパスを基準とし、`AdjacentBooks` に同じ kind、利用可能な前後の本、その状態と任意のページ数を返す。削除・再構築の成功応答に次のパスがある場合、pipe はそのパスを基準に更新して cursor を破棄する。
+
+継続を要求した場合は Library UI 側が削除前の順序（対象が順序にない場合は filesystem の順序）から次を優先し、なければ前を選ぶ。
 
 ---
 
@@ -505,17 +555,17 @@ Viewer は表示のみ更新する。
 
 ## Snapshot
 
-本IPC契約に、Archive / FolderBookのnavigation用読み取り専用snapshotはない。
-pipe threadはnamed pipeの送受信を担当し、Library側の要求はUI entityへ渡す。
-`LibraryWindow.handle_ipc`がUI entity内でLibraryModelを使って要求を解決し、pipe threadは
-応答を受け取って送信する。IPC用threadからLibraryModelを直接読み書きしない。
+`LibraryModel` は本移動用の読み取り専用 `NavigationSnapshot` を公開する。snapshot は revision、順序の方針変更を追跡する内部 revision、フィルタ・ソート済みの現在と直前の本順序、正規化したお気に入りパス集合、再開設定を持つ。順序の対象は navigation 可能な Archive / FolderBook で、navigation thumbnail failure を除く。pipe worker は snapshot の参照を取得し、Library の UI entity やモデルを直接読み書きせずに通常の本移動と隣接本を解決する。
 
 `ImageOrderSnapshot`は別用途で、画像フォルダを開くSnapshotOnly Viewerへ渡す任意の画像順序情報である。
 `folder`、`start_image`、`ordered_images`を持ち、Libraryのvisible画像項目から同じfolderの順序を作る。
 開始画像がその順序に含まれないなど、整合した順序が作れない場合は省略する。
 ViewerはSnapshotOnlyの場合にこの情報で画像フォルダの表示順と開始画像を初期化する。
-これはArchive / FolderBook間のnavigation orderではなく、上記の`previous_navigation_books` anchorや
-filesystem fallbackとも別のデータである。
+有効な画像順序を適用した場合、その順序で求めた開始位置が CLI の初期インデックスに優先する。
+画像順序を適用しない場合、再開ページは初期ロード前かつ CLI の開始ページ指定がない場合に使う。
+画像順序と Archive / FolderBook の navigation snapshot は別々に扱う。
+
+Library の通常起動では接続済み Viewer が本移動、関連状態取得、お気に入り、フィルタ、Library 経由の削除・再構築を利用する。履歴経由には pipe を持たない起動があり、Standalone・Detached・切断時には接続を必要とする操作を利用できない。SnapshotOnly では画像順序用の状態取得が可能だが、Viewer の通常の本移動・お気に入り・フィルタ・Library 経由の削除操作は無効。表紙変更や読書セッション通知はそれぞれの既存条件に従う。これらの起動モードによる機能制限は Viewer 側の操作条件であり、pipe peer の確認は削除・再構築権限に別途使用する。
 
 `SnapshotUnavailable`と`SnapshotPathMismatch`は予約済みerror codeであり、
 現行navigation resolverが使うnavigation snapshotの失敗通知ではない。

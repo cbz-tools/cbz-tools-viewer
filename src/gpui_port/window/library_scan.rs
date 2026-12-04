@@ -373,7 +373,17 @@ impl LibraryWindow {
             .collect::<Vec<_>>();
         let full_background_job_rebuild = !refresh_same_directory;
         if preserve_same_directory_state {
+            for id in scanned.source_snapshots.keys() {
+                if !old_snapshots.contains_key(id) {
+                    this.thumbnail_store.clear_display_request_stale(id);
+                }
+            }
             for id in &changed_ids {
+                if !scanned.source_snapshots.contains_key(id) {
+                    // Retire thumbnail requests submitted before the scan observed
+                    // the removal, including requests submitted after a rename.
+                    this.thumb_worker.invalidate_book_thumbnail(id.clone());
+                }
                 this.remove_cached_thumbnail(id, cx);
                 this.thumbnail_store.clear_ready(id);
                 this.thumbnail_store.clear_loading(id);
@@ -589,24 +599,6 @@ impl LibraryWindow {
         cx.notify();
     }
 
-    pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_dialog_open {
-            return;
-        }
-        self.about_dialog_open = true;
-        window.focus(&self.about_close_focus, cx);
-        cx.notify();
-    }
-
-    pub(super) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.about_dialog_open {
-            return;
-        }
-        self.about_dialog_open = false;
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
     pub(super) fn install_app_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
         if self.app_settings.theme_name != settings.theme_name {
             self.history_theme_revision = self.history_theme_revision.wrapping_add(1);
@@ -618,6 +610,12 @@ impl LibraryWindow {
         if self.app_settings.external_tools != settings.external_tools {
             self.external_tool_feedback = None;
             self.external_tool_config_epoch = self.external_tool_config_epoch.wrapping_add(1);
+        }
+        if self.app_settings.resume_from_last_reading_position
+            != settings.resume_from_last_reading_position
+        {
+            self.model
+                .set_navigation_resume(settings.resume_from_last_reading_position);
         }
         self.app_settings = settings;
         if preview_geometry_changed {
@@ -715,7 +713,8 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.grid_scroll.bounds().contains(&event.position) {
+        // This listener runs in window capture, before the dialog's scroll body.
+        if window.has_active_dialog(cx) || !self.grid_scroll.bounds().contains(&event.position) {
             return;
         }
         let focus_is_outside_grid = window
@@ -1235,8 +1234,11 @@ impl LibraryWindow {
             launch_args.status_path.display()
         );
         let ipc_tx = self.ipc_tx.clone();
+        let snapshot = self.model.navigation_snapshot.clone();
         let launch =
-            cx.background_spawn(async move { open_viewer_process_sync(launch_args, ipc_tx) });
+            cx.background_spawn(
+                async move { open_viewer_process_sync(launch_args, ipc_tx, snapshot) },
+            );
 
         cx.spawn(async move |weak, cx| {
             if let Err(error) = launch.await {
@@ -1318,6 +1320,7 @@ impl LibraryWindow {
                         image_order_snapshot,
                         geometry: self.viewer_launch_geometry,
                         error_context: "Open image viewer",
+                        confirm_open: false,
                         resources: self.resources.clone(),
                         app_settings: self.app_settings.clone(),
                         settings_revision: self.settings_revision,
@@ -1351,6 +1354,7 @@ impl LibraryWindow {
                 image_order_snapshot: None,
                 geometry: self.viewer_launch_geometry,
                 error_context: "Open viewer",
+                confirm_open: false,
                 resources: self.resources.clone(),
                 app_settings: self.app_settings.clone(),
                 settings_revision: self.settings_revision,
@@ -1396,11 +1400,35 @@ impl LibraryWindow {
         .detach();
     }
 
-    pub(super) fn unregister_directory(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.pending_confirmation =
-            Some(LibraryConfirmation::UnregisterDirectory(path.to_path_buf()));
-        self.confirmation_choice = LibraryConfirmationChoice::Confirm;
-        cx.notify();
+    pub(super) fn unregister_directory(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
+        let mut registrations = self
+            .model
+            .session
+            .favorite_dirs
+            .iter()
+            .filter(|registration| {
+                crate::util::path_eq::paths_equivalent_for_selection(Path::new(registration), path)
+            });
+        match (registrations.next(), registrations.next()) {
+            (Some(registration), None) => {
+                self.open_library_confirmation(
+                    LibraryConfirmation::UnregisterDirectory(registration.clone()),
+                    cx,
+                );
+            }
+            _ => {
+                self.status = "Directory registration changed. Reopen the confirmation.".into();
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn listen_external_results(

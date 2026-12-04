@@ -25,6 +25,37 @@ pub(super) struct LibraryPresentationSnapshot {
     pub(super) grid_scrollbar_visible: bool,
 }
 
+impl LibraryWindow {
+    pub(super) fn show_library_notification(
+        &mut self,
+        message: impl Into<gpui_kit::SharedString>,
+        timeout: Option<Duration>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // An explicit notification supersedes any status pending its next render.
+        self.observed_status.clone_from(&self.status);
+
+        // Dropping the previous task cancels its pending removal of this shared ID.
+        self.status_notification_task = None;
+        window.push_notification(
+            Notification::info(message)
+                .id::<LibraryNotification>()
+                .autohide(timeout.is_none()),
+            cx,
+        );
+        if let Some(timeout) = timeout {
+            let window_handle = self.window_handle;
+            self.status_notification_task = Some(cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor().timer(timeout).await;
+                let _ = cx.update_window(window_handle, |_, window, cx| {
+                    window.remove_notification::<LibraryNotification>(cx);
+                });
+            }));
+        }
+    }
+}
+
 impl Drop for LibraryWindow {
     fn drop(&mut self) {
         let y = self
@@ -54,8 +85,11 @@ impl Render for LibraryWindow {
         let language = render_labels.language;
         let body = self.render_library_body(window, pane_layout, visible, language, cx);
         let settings_panel = self.settings_panel.clone();
-        let dialogs_displayed = self.pending_confirmation.is_some() || self.about_dialog_open;
-        let divider_reset_tracker = self.divider_reset_tracker(settings_panel.is_some());
+        let divider_reset_tracker = if window.has_active_dialog(cx) {
+            None
+        } else {
+            self.divider_reset_tracker(settings_panel.is_some())
+        };
         let toolbar = self
             .toolbar_entity
             .clone()
@@ -78,40 +112,31 @@ impl Render for LibraryWindow {
                 cx,
                 crate::gpui_port::theme::UiColor::Foreground,
             ))
-            .key_context(if self.pending_confirmation.is_some() {
-                crate::gpui_port::components::CONFIRMATION_KEY_CONTEXT
-            } else {
-                LIBRARY_KEY_CONTEXT
-            })
+            .key_context(LIBRARY_KEY_CONTEXT)
             .on_action(cx.listener(|this, shortcut: &LibraryShortcut, window, cx| {
                 this.dispatch_shortcut(shortcut, window, cx);
             }))
             .on_action(
                 cx.listener(|_, _: &gpui_kit::base::actions::Cancel, _, cx| cx.stop_propagation()),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.pending_confirmation.is_some() {
-                    this.keyboard(event, window, cx);
-                } else if this.confirmation_keys.contains(&event.keystroke.key) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_key_up(cx.listener(|this, event: &gpui_kit::KeyUpEvent, _, cx| {
-                if this.confirmation_keys.release(&event.keystroke.key)
-                    || this.pending_confirmation.is_some()
-                {
+            .capture_key_up(cx.listener(|this, _: &gpui_kit::KeyUpEvent, window, cx| {
+                // The Kit dialog is a sibling of this Library surface.
+                if this.confirmation_blocks_library_input() || window.has_active_dialog(cx) {
                     cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.keyboard(event, window, cx);
             }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 #[cfg(windows)]
                 let own_drag_active = crate::platform::windows_dispatch::external_drag_active();
                 #[cfg(not(windows))]
                 let own_drag_active = false;
-                if !own_drag_active && !this.has_modal_input_blocker() {
+                if !own_drag_active
+                    && !this.has_modal_input_blocker()
+                    && !window.has_active_dialog(cx)
+                {
                     this.handle_external_drop(paths, cx);
                 }
             }))
@@ -127,23 +152,23 @@ impl Render for LibraryWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            if !this.has_modal_input_blocker() {
+                            if !this.has_modal_input_blocker() && !window.has_active_dialog(cx) {
                                 window.focus(&this.focus, cx);
                             }
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Navigate(NavigationDirection::Back),
-                        cx.listener(|this, _, _, cx| {
-                            if !this.has_modal_input_blocker() {
+                        cx.listener(|this, _, window, cx| {
+                            if !this.has_modal_input_blocker() && !window.has_active_dialog(cx) {
                                 this.navigate_backward(cx);
                             }
                         }),
                     )
                     .on_mouse_down(
                         MouseButton::Navigate(NavigationDirection::Forward),
-                        cx.listener(|this, _, _, cx| {
-                            if !this.has_modal_input_blocker() {
+                        cx.listener(|this, _, window, cx| {
+                            if !this.has_modal_input_blocker() && !window.has_active_dialog(cx) {
                                 this.navigate_forward(cx);
                             }
                         }),
@@ -152,10 +177,14 @@ impl Render for LibraryWindow {
                     .children(divider_reset_tracker),
             )
             .children(settings_panel)
-            .children(self.rename_dialog.clone())
-            .children(self.properties_dialog.clone())
-            .children(self.group_dialog.clone())
-            .children(dialogs_displayed.then(|| self.dialogs.clone()))
+            .when(
+                self.settings_panel.is_some() && self.confirmation_blocks_library_input(),
+                |surface| {
+                    surface.child(crate::gpui_port::components::modal_input_barrier(
+                        div().absolute().inset_0(),
+                    ))
+                },
+            )
     }
 }
 
@@ -206,22 +235,6 @@ impl LibraryWindow {
             &mut self.native_titlebar_colors,
         );
 
-        let dialogs_input = self.library_dialogs_input(window);
-        self.dialogs
-            .update(cx, |dialogs, cx| dialogs.update_input(dialogs_input, cx));
-        let confirmation_pending = self.pending_confirmation.is_some();
-        let confirmation_choice = self.confirmation_choice;
-        let library_focus = self.focus.clone();
-        self.dialogs.update(cx, |dialogs, cx| {
-            dialogs.sync_confirmation_focus(
-                confirmation_pending,
-                confirmation_choice,
-                &library_focus,
-                window,
-                cx,
-            );
-        });
-
         self.reconcile_preview_for_presentation(cx);
         self.prepare_window_geometry(window, cx);
         self.publish_library_tree_input(cx);
@@ -267,20 +280,12 @@ impl LibraryWindow {
                 || status_message.starts_with("Scanning ")
                 || status_message.ends_with(" entries");
             if !is_internal_status {
-                window.push_notification(
-                    Notification::info(status_message)
-                        .id::<LibraryStatusNotification>()
-                        .autohide(false),
+                self.show_library_notification(
+                    status_message,
+                    Some(Duration::from_secs(2)),
+                    window,
                     cx,
                 );
-                let window_handle = self.window_handle;
-                self.status_notification_task =
-                    Some(cx.spawn(async move |_, cx: &mut AsyncApp| {
-                        cx.background_executor().timer(Duration::from_secs(2)).await;
-                        let _ = cx.update_window(window_handle, |_, window, cx| {
-                            window.remove_notification::<LibraryStatusNotification>(cx);
-                        });
-                    }));
             }
         }
 
@@ -603,12 +608,8 @@ impl LibraryWindow {
 
     fn divider_reset_tracker(&self, settings_panel_open: bool) -> Option<AnyElement> {
         (self.model.session.left_pane_visible
-            && self.pending_confirmation.is_none()
-            && !settings_panel_open
-            && self.rename_dialog.is_none()
-            && self.properties_dialog.is_none()
-            && self.group_dialog.is_none()
-            && !self.about_dialog_open)
+            && !self.confirmation_blocks_library_input()
+            && !settings_panel_open)
             .then(|| {
                 pane_divider_gesture_capture(
                     self.left_pane_resize.clone(),
