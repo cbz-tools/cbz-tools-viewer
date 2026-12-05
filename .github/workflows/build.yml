@@ -53,7 +53,7 @@ jobs:
         with:
           path: |
             target/release
-          key: ${{ runner.os }}-target-release-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', 'rust-toolchain') }}
+          key: ${{ runner.os }}-target-release-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', 'rust-toolchain', 'scripts/ffmpeg-9.0.3.patch') }}
           restore-keys: |
             ${{ runner.os }}-target-release-
       - name: Report Cargo cache status
@@ -62,7 +62,7 @@ jobs:
           Write-Host "cargo cache key: ${{ runner.os }}-cargo-registry-git-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', 'rust-toolchain') }}"
           Write-Host "cargo cache-hit: ${{ steps.cargo-cache.outputs.cache-hit }}"
           Write-Host "cargo cache paths: ~\\.cargo\\registry, ~\\.cargo\\git"
-          Write-Host "target cache key: ${{ runner.os }}-target-release-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', 'rust-toolchain') }}"
+          Write-Host "target cache key: ${{ runner.os }}-target-release-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', 'rust-toolchain', 'scripts/ffmpeg-9.0.3.patch') }}"
           Write-Host "target cache-hit: ${{ steps.target-cache.outputs.cache-hit }}"
           Write-Host "target cache path: target/release"
       - name: Setup MSVC Developer Command Prompt
@@ -165,13 +165,26 @@ jobs:
           }
           $elapsed = (Get-Date) - $start
           Write-Host ("dav1d vcpkg elapsed seconds: {0:N2}" -f $elapsed.TotalSeconds)
+      - name: Check out pinned FFmpeg ports
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 114d9fe62faf35856b45cf55cb93b57028a45d63
+          path: target/vcpkg-ffmpeg-ports
+          sparse-checkout: |
+            ports/ffmpeg
+            ports/ffmpeg-bin2c
+          persist-credentials: false
       - name: Install FFmpeg (vcpkg, dynamic LGPL build)
         shell: pwsh
         run: |
           # ff-sys requires the x64-windows development files and links the
           # FFmpeg libraries dynamically. Do not enable GPL or nonfree features.
           $start = Get-Date
-          & (Join-Path $env:CBZ_VCPKG_ROOT "vcpkg.exe") install "ffmpeg[avcodec,avformat,avfilter,swresample,swscale]:x64-windows"
+          $ports = Join-Path $env:GITHUB_WORKSPACE "target/vcpkg-ffmpeg-ports"
+          git -C $ports apply --ignore-space-change --directory=ports (Join-Path $env:GITHUB_WORKSPACE "scripts/ffmpeg-9.0.3.patch")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:CBZ_VCPKG_ROOT "vcpkg.exe") install "ffmpeg[avcodec,avformat,avfilter,swresample,swscale]:x64-windows" "--overlay-ports=$ports/ports"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
@@ -264,15 +277,6 @@ jobs:
             Write-Error "FFmpeg/vcpkg license notices are missing"
             exit 1
           }
-      - name: Package FFmpeg source bundle
-        if: github.event_name == 'push'
-        shell: pwsh
-        run: |
-          & .\scripts\package_ffmpeg_source.ps1 `
-            -Version "${{ github.ref_name }}" `
-            -VcpkgRoot $env:CBZ_VCPKG_ROOT `
-            -OutputDir "target/package" `
-            -Triplet "x64-windows"
       - name: cargo build --release (core)
         shell: pwsh
         run: |
@@ -343,21 +347,33 @@ jobs:
           }
       - name: Resolve release package version
         shell: pwsh
+        env:
+          CBZ_REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          $version = "${{ github.event.inputs.version }}"
-          if ("${{ github.event_name }}" -eq "push") {
-            $version = "${{ github.ref_name }}"
+          $version = $env:CBZ_REQUESTED_VERSION
+          if ($env:GITHUB_EVENT_NAME -eq "push") {
+            $version = $env:GITHUB_REF_NAME
           }
           if ([string]::IsNullOrWhiteSpace($version)) {
             $version = "dev"
           }
 
+          if ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$') { throw "Invalid package version: $version" }
           $packageName = "cbz-tools-viewer-$version-windows-x64"
           Add-Content $env:GITHUB_ENV "CBZ_RELEASE_VERSION=$version"
           Add-Content $env:GITHUB_ENV "CBZ_RELEASE_PACKAGE=$packageName"
 
           Write-Host "CBZ_RELEASE_VERSION=$version"
           Write-Host "CBZ_RELEASE_PACKAGE=$packageName"
+      - name: Package FFmpeg source bundle
+        shell: pwsh
+        run: |
+          & .\scripts\package_ffmpeg_source.ps1 `
+            -Version $env:CBZ_RELEASE_VERSION `
+            -VcpkgRoot $env:CBZ_VCPKG_ROOT `
+            -OutputDir "target/package" `
+            -Triplet "x64-windows" `
+            -PortDir "target/vcpkg-ffmpeg-ports/ports/ffmpeg"
       - name: Package release zip
         shell: pwsh
         run: |

@@ -8,7 +8,11 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$OutputDir,
 
-  [string]$Triplet = "x64-windows"
+  [string]$Triplet = "x64-windows",
+
+  [string]$PortDir = (Join-Path $VcpkgRoot "ports/ffmpeg"),
+
+  [string]$VcpkgExecutable = (Join-Path $VcpkgRoot "vcpkg.exe")
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,15 +79,18 @@ function Get-PortValue {
   return $match.Groups["value"].Value.Trim('"')
 }
 
+if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$') { throw "Invalid package version: $Version" }
 $vcpkgRoot = Get-FullPath $VcpkgRoot
 $outputDir = Get-FullPath $OutputDir
-$vcpkgExe = Join-Path $vcpkgRoot "vcpkg.exe"
-$portDir = Get-FullPath (Join-Path $vcpkgRoot "ports/ffmpeg")
+$vcpkgExe = Get-FullPath $VcpkgExecutable
+$portDir = (Resolve-Path -LiteralPath $PortDir).Path
 $installedRoot = Get-FullPath (Join-Path $vcpkgRoot "installed/$Triplet")
 $bundleName = "ffmpeg-source-$Version"
 $zipPath = Join-Path $outputDir "$bundleName.zip"
-$stageDir = Join-Path $outputDir ".ffmpeg-source-stage-$Version"
-$workDir = Join-Path $outputDir ".ffmpeg-source-work-$Version"
+$runId = [guid]::NewGuid().ToString("N")
+$stageDir = Join-Path $outputDir ".ffmpeg-source-stage-$runId"
+$workDir = Join-Path $outputDir ".ffmpeg-source-work-$runId"
+$tempZip = Join-Path $outputDir ".ffmpeg-source-$runId.tmp"
 
 try {
   if (!(Test-Path -LiteralPath $vcpkgExe -PathType Leaf)) {
@@ -100,18 +107,6 @@ try {
     throw "The FFmpeg portfile or vcpkg manifest is missing from $portDir"
   }
 
-  if (Test-Path -LiteralPath $stageDir) {
-    Remove-Item -LiteralPath $stageDir -Recurse -Force
-  }
-  if (Test-Path -LiteralPath $workDir) {
-    Remove-Item -LiteralPath $workDir -Recurse -Force
-  }
-  if (Test-Path -LiteralPath $zipPath) {
-    Remove-Item -LiteralPath $zipPath -Force
-  }
-  New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-  New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-
   $portFileText = Get-Content -LiteralPath $portFilePath -Raw
   $portManifest = Get-Content -LiteralPath $portManifestPath -Raw | ConvertFrom-Json
   $portVersion = Get-ManifestVersion $portManifest $portManifestPath
@@ -120,9 +115,11 @@ try {
     $portVersionNumber = [int]$portManifest.'port-version'
   }
 
-  $repo = Get-PortValue $portFileText "REPO"
-  $sourceRef = Get-PortValue $portFileText "REF"
-  $sourceRef = $sourceRef.Replace('${VERSION}', $portVersion)
+  if ($portVersion -ne "9.0.3") { throw "Expected FFmpeg port 9.0.3, got $portVersion" }
+  $sourceUrl = (Get-PortValue $portFileText "URLS").Replace('${VERSION}', $portVersion)
+  if ($sourceUrl -ne "https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz") {
+    throw "Unexpected FFmpeg source URL: $sourceUrl"
+  }
   $sourceSha512 = Get-PortValue $portFileText "SHA512"
 
   $patchBlockMatch = [regex]::Match(
@@ -142,8 +139,11 @@ try {
     throw "The FFmpeg portfile PATCHES block is empty"
   }
 
-  $sourceUrl = "https://github.com/$repo/archive/$sourceRef.tar.gz"
-  $archivePath = Join-Path $workDir "ffmpeg-source.tar.gz"
+
+  New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+  $archivePath = Join-Path $workDir "ffmpeg-9.0.3.tar.xz"
   $extractDir = Join-Path $workDir "extracted"
   Invoke-WebRequest -Uri $sourceUrl -OutFile $archivePath
 
@@ -153,7 +153,7 @@ try {
   }
 
   New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-  & tar.exe -xzf $archivePath -C $extractDir
+  & tar.exe -xf $archivePath -C $extractDir
   if ($LASTEXITCODE -ne 0) {
     throw "The FFmpeg source archive could not be extracted"
   }
@@ -223,44 +223,32 @@ try {
     throw "The installed FFmpeg avcodec development files were not found"
   }
 
-  $probeSource = Join-Path $workDir "avcodec_configuration_probe.c"
-  $probeExe = Join-Path $workDir "avcodec_configuration_probe.exe"
-  @'
-#include <stdio.h>
-#include <libavcodec/avcodec.h>
-
-int main(void) {
-    const char *configuration = avcodec_configuration();
-    if (configuration == NULL) {
-        return 2;
+  if (-not ("CbzFfmpegSdk" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class CbzFfmpegSdk {
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr TextFn();
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, ExactSpelling=true)]
+    private static extern IntPtr LoadLibraryExW(string dll, IntPtr file, uint flags);
+    public static string Read(string dll, string symbol) {
+        IntPtr module = LoadLibraryExW(dll, IntPtr.Zero, 0x1100);
+        if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            return Marshal.PtrToStringAnsi(
+                Marshal.GetDelegateForFunctionPointer<TextFn>(NativeLibrary.GetExport(module, symbol))());
+        } finally { NativeLibrary.Free(module); }
     }
-    puts(configuration);
-    return 0;
 }
-'@ | Set-Content -LiteralPath $probeSource -Encoding ascii
-
-  $clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue
-  if (!$clCommand) {
-    throw "MSVC cl.exe was not found for the FFmpeg configuration probe"
+"@
   }
-  & $clCommand.Source /nologo "/I$includeDir" $probeSource /link "/LIBPATH:$libDir" avcodec.lib "/OUT:$probeExe"
-  if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-    throw "The avcodec configuration probe could not be compiled"
-  }
-
-  $previousPath = $env:PATH
-  try {
-    $env:PATH = "$binDir;$previousPath"
-    $configurationLines = @(& $probeExe 2>&1)
-    $probeExitCode = $LASTEXITCODE
-  }
-  finally {
-    $env:PATH = $previousPath
-  }
-  if ($probeExitCode -ne 0) {
-    throw "The avcodec configuration probe failed: $($configurationLines -join ' ')"
-  }
-  $configuration = ($configurationLines -join ' ').Trim()
+  $avutil = @(Get-ChildItem -LiteralPath $binDir -Filter "avutil-*.dll" -File)
+  $avcodec = @(Get-ChildItem -LiteralPath $binDir -Filter "avcodec-*.dll" -File)
+  if ($avutil.Count -ne 1 -or $avcodec.Count -ne 1) { throw "FFmpeg DLLs missing or ambiguous in $binDir" }
+  $sdkVersion = [CbzFfmpegSdk]::Read($avutil[0].FullName, "av_version_info")
+  if ($sdkVersion -ne $portVersion) { throw "FFmpeg DLL version $sdkVersion does not match port $portVersion" }
+  $configuration = [CbzFfmpegSdk]::Read($avcodec[0].FullName, "avcodec_configuration")
   if ($configuration -notmatch '(^|\s)--disable-static(?=\s|$)' -or
       $configuration -notmatch '(^|\s)--enable-shared(?=\s|$)') {
     throw "The installed FFmpeg was not verified as dynamic/shared: $configuration"
@@ -276,7 +264,7 @@ int main(void) {
   $avcodecDll = $avcodecDlls[0]
   $avcodecSha256 = (Get-FileHash -LiteralPath $avcodecDll.FullName -Algorithm SHA256).Hash
 
-  $gitOutput = @(& git -C $vcpkgRoot rev-parse HEAD 2>$null)
+  $gitOutput = @(& git -C $portDir rev-parse HEAD 2>$null)
   if ($LASTEXITCODE -ne 0 -or $gitOutput.Count -eq 0) {
     throw "The vcpkg checkout commit could not be determined"
   }
@@ -292,6 +280,11 @@ int main(void) {
   New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
   Copy-DirectoryContents $sourceRoot $sourceDestination
   Copy-DirectoryContents $portDir $portDestination
+  $portsRoot = Split-Path -Parent $portDir
+  Copy-DirectoryContents (Join-Path $portsRoot "ffmpeg-bin2c") (Join-Path $stageDir "vcpkg-port-bin2c")
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot "ffmpeg-9.0.3.LICENSE.txt") -Destination (Join-Path $stageDir "vcpkg-LICENSE.txt")
+  Copy-Item -LiteralPath (Join-Path $installedRoot "share/ffmpeg/vcpkg.spdx.json") -Destination $stageDir
+  Copy-Item -LiteralPath (Join-Path $installedRoot "share/ffmpeg/copyright") -Destination (Join-Path $stageDir "ffmpeg-copyright.txt")
 
   $buildInfo = @(
     "Public CBZ Viewer release/tag: $Version",
@@ -300,15 +293,13 @@ int main(void) {
     "triplet: $Triplet",
     "FFmpeg port/version: ffmpeg $portVersion (port-version $portVersionNumber)",
     "resolved features (vcpkg ABI info): $features",
-    "FFmpeg upstream repo: $repo",
-    "FFmpeg upstream ref: $sourceRef",
     "FFmpeg source archive URL: $sourceUrl",
     "FFmpeg source SHA512 (expected): $sourceSha512",
     "FFmpeg source SHA512 (verified): $actualSha512",
     "avcodec DLL filename: $($avcodecDll.Name)",
     "avcodec DLL SHA256: $avcodecSha256",
     "avcodec_configuration result: $configuration",
-    "source state: GitHub archive with all listed vcpkg FFmpeg patches applied",
+    "source state: official archive with all listed vcpkg FFmpeg patches applied",
     "vcpkg port contents: complete ports/ffmpeg directory",
     "",
     "Applied vcpkg FFmpeg patches (portfile order):"
@@ -319,16 +310,18 @@ int main(void) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $stageDir,
-    $zipPath,
+    $tempZip,
     [System.IO.Compression.CompressionLevel]::Optimal,
     $false
   )
+  [IO.File]::Move($tempZip, $zipPath, $true)
   if (!(Test-Path -LiteralPath $zipPath -PathType Leaf) -or (Get-Item -LiteralPath $zipPath).Length -eq 0) {
     throw "FFmpeg source bundle ZIP was not created: $zipPath"
   }
   Write-Host "FFmpeg source bundle: $zipPath"
 }
 finally {
+  if (Test-Path -LiteralPath $tempZip -PathType Leaf) { Remove-Item -LiteralPath $tempZip -Force }
   if (Test-Path -LiteralPath $stageDir) {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
   }

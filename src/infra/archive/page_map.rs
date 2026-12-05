@@ -20,9 +20,72 @@ use crate::{
 mod rar_adaptive;
 
 #[cfg(feature = "rar")]
-pub(crate) use rar_adaptive::RarPageMapSlowOutcome;
+pub(crate) use rar_adaptive::{
+    build_book_page_map_fast_from_rar_path, build_book_page_map_slow_from_rar_path,
+};
+
 #[cfg(feature = "rar")]
-pub(crate) use rar_adaptive::build_book_page_map_slow_from_rar_path;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RarPageMapSlowFailureReason {
+    OpenArchive,
+    ReadHeader,
+    ProcessFile,
+    Metadata,
+    UnsupportedFormat,
+    NoImageEntries,
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RarPageMapSlowFailure {
+    pub page_index: Option<u32>,
+    pub entry_index: Option<u32>,
+    pub reason: RarPageMapSlowFailureReason,
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RarPageMapFastSlowReason {
+    UnsupportedArchive,
+    UnsupportedPage,
+    HeaderLimit,
+    ReaderLimit,
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RarPageMapFastFailureReason {
+    OpenArchive,
+    ReadEntry,
+    InvalidHeader,
+    UnsupportedFormat,
+    NoImageEntries,
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RarPageMapFastStatus {
+    Ready,
+    RequiresComplete(RarPageMapFastSlowReason),
+    Failed(RarPageMapFastFailureReason),
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Debug)]
+pub(crate) struct RarPageMapFastOutput {
+    pub status: RarPageMapFastStatus,
+    pub pages: Vec<PageDescriptor>,
+    pub entry_index: Option<u32>,
+    pub probe_bytes_received: u64,
+    pub elapsed: Duration,
+}
+
+#[cfg(feature = "rar")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RarPageMapSlowOutcome {
+    Success(BookPageMap),
+    Failure(RarPageMapSlowFailure),
+}
 
 /// Folder の FAST 判定。Ready だけが cache 保存へ進める。
 /// RequiresComplete は complete 経路を持つ呼び出し側だけが扱う。

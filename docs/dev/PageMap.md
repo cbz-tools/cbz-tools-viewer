@@ -31,7 +31,7 @@ ThumbnailとPage Mapは独立したartifactであり、生成結果・恒久失�
 | コンテナ | ページ順 | 生成方式 |
 |---|---|---|
 | ZIP / CBZ | Readerの画像natural sort順 | FAST、必要に応じてSLOW |
-| RAR / CBR | 画像natural sort順（同順位はentry index順） | SLOW |
+| RAR / CBR | 画像natural sort順（同順位はentry index順） | Library FAST、対象外はSLOW |
 | FolderBook | FolderImageReaderの画像順 | FAST、必要に応じてSLOW |
 | EPUB画像本 | container.xml → OPF manifest / spine → XHTML内の画像参照順 | FAST、必要に応じてSLOW |
 
@@ -57,11 +57,13 @@ WebPはRIFFのVP8 / VP8L / VP8Xから寸法を取得する。VP8XはCanvas寸法
 
 FolderBookとEPUB画像本はReaderの読書順で画像データを取得し、JPEGにはTurboJPEGのヘッダー解析、PNG / WebPには軽量probeを使用する。全ページを確定できなければRequiresCompleteとなる。SLOWは画像の実体に基づき形式・寸法を判定する。
 
-RAR / CBRはSLOWで画像entryをcallbackにより全量受信し、軽量metadata取得を優先する。確定できない場合は通常metadata取得を使用する。基本は逐次処理とし、256 MiB以上・画像256枚以上かつnon-solid、非暗号化、非分割と確認できる場合に限り最大4 workerの並列処理を許可する。並列処理失敗時は逐次処理へfallbackする。内部worker数にかかわらずPage Mapの読書順は同一とする。
+RAR / CBR のFAST生成はLibraryに限定する。非solid・非暗号化・単一volumeでは、stored画像をmemberの先頭から直接読み、圧縮RAR5 family画像はstreaming readerでJPEG / PNG / WebPの論理寸法が確定した時点でreaderを破棄する。圧縮RAR4、暗号化・solid・multipart、FAST対象外画像、1 MiB上限内に確定できない画像は本単位でRequiresCompleteとし、部分descriptorを捨てて既存SLOWへ委譲する。streaming readerはbuffered decode limitを0、decode workerを0、thread数を1にし、dictionaryを64 MiB、reader workspaceを72 MiBに制限する。rars 0.13.2はRAR5とRAR7を同じ`Rar50Plus` familyとして公開し、正確なarchive versionを識別するAPIを持たないため、圧縮FASTはこのfamilyを対象にする。RAR7を除外するにはrars側のversion APIが必要である。
+
+RAR FASTは画像本文の完全性検査を目的としない。FAST中の読み取り・展開エラー、JPEG / PNGのinvalid header、archive構造の破損はFailedとして保持し、SLOWへ置き換えない。SLOWは画像entryをcallbackにより全量受信し、軽量metadata取得を優先する。確定できない場合は通常metadata取得を使用する。archive順に一度だけ逐次展開し、solid entryの先行範囲も一回のdecoder traversalで処理する。画像bytesはmetadata確定後に破棄する。Page Mapの読書順は画像名のnatural sort順とし、同順位はarchive index順とする。
 
 ## Libraryの生成・補完
 
-Libraryは通常のサムネイル処理と連携してPage Map cacheを参照し、必要なFAST生成またはSLOW要求を扱う。PageMapCoordinatorが完全な結果を保存し、SLOWはサムネイルのGlobal並列枠とは独立した1枠で処理する。RAR内部の並列処理はこの本単位のSLOW枠の内側に位置する。
+Libraryは通常のサムネイル処理と連携してPage Map cacheを参照し、必要なFAST生成またはSLOW要求を扱う。PageMapCoordinatorが完全な結果を保存し、SLOWはサムネイルのGlobal並列枠とは独立した1枠で処理する。RAR SLOWはarchive内で逐次展開する。
 
 SLOWの予約はBookId、SourceRevision、要求generation、artifact generation、book artifact generationに基づいて重複を抑止する。保存・完了通知には現在の世代とsourceの有効性を要求し、削除・変更・cache clear等によって無効になった結果を採用しない。
 

@@ -20,6 +20,10 @@ use crate::domain::bgra8::Bgra8Pixels;
 use crate::domain::page::ImageFormatHint;
 use crate::domain::page_map::{BookPageMap, SourceRevision};
 use crate::domain::thumbnail::Thumbnail;
+#[cfg(feature = "rar")]
+use crate::infra::archive::page_map::{
+    RarPageMapFastStatus, build_book_page_map_fast_from_rar_path,
+};
 use crate::infra::archive::{
     BookReader, BookSourceKind, book_source_kind,
     epub::{EpubImageReader, EpubPageMapFastOutcome, build_book_page_map_fast_from_epub_reader},
@@ -4271,19 +4275,15 @@ fn page_map_cache_miss_deferred(
     task_generation: u64,
     page_map_cache: Arc<PageMapDiskCache>,
 ) -> Option<DeferredCache> {
-    let request = build_page_map_complete_request(
+    let page_map = page_map_miss_deferred_for_task(
         task,
         source_revision,
         shared,
+        generation,
         task_generation,
-        page_map_cache,
-    );
-    if !shared
-        .page_map_coordinator
-        .reserve_page_map_complete_request(&request)
-    {
-        return None;
-    }
+        Arc::clone(&page_map_cache),
+    )?;
+    let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
     Some(DeferredCache {
         generation: Arc::clone(generation),
         artifact_generation: Arc::clone(&shared.artifact_generation),
@@ -4291,8 +4291,8 @@ fn page_map_cache_miss_deferred(
         artifact_gate: Arc::clone(&shared.artifact_gate),
         page_map_coordinator: Arc::clone(&shared.page_map_coordinator),
         task_generation,
-        task_artifact_generation: request.task_artifact_generation,
-        task_book_artifact_generation: request.task_book_artifact_generation,
+        task_artifact_generation,
+        task_book_artifact_generation: task.book_artifact_generation,
         disk_cache: Arc::clone(&shared.disk_cache),
         id: task.book_id.clone(),
         source_path: Arc::clone(&task.path),
@@ -4300,8 +4300,102 @@ fn page_map_cache_miss_deferred(
         modified: task.expected_modified,
         thumb: None,
         is_video_thumbnail: false,
-        page_map: Some(DeferredPageMap::Complete { request }),
+        page_map: Some(page_map),
     })
+}
+
+fn page_map_miss_deferred_for_task(
+    task: &ThumbTask,
+    source_revision: &SourceRevision,
+    shared: &WorkerShared,
+    generation: &Arc<AtomicU64>,
+    task_generation: u64,
+    page_map_cache: Arc<PageMapDiskCache>,
+) -> Option<DeferredPageMap> {
+    #[cfg(feature = "rar")]
+    let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
+    if task_generation != generation.load(Ordering::Relaxed)
+        || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+        || !thumb_task_file_snapshot_matches(task)
+    {
+        return None;
+    }
+
+    #[cfg(feature = "rar")]
+    if matches!(book_source_kind(&task.path), BookSourceKind::Rar) {
+        let started = Instant::now();
+        let output = build_book_page_map_fast_from_rar_path(&task.path);
+        tracing::debug!(
+            path = %task.path.display(),
+            status = ?output.status,
+            page_count = output.pages.len(),
+            entry_index = ?output.entry_index,
+            probe_bytes_received = output.probe_bytes_received,
+            probe_elapsed_ms = output.elapsed.as_millis(),
+            worker_elapsed_ms = started.elapsed().as_millis(),
+            "rar page-map fast lane complete"
+        );
+
+        if task_generation != generation.load(Ordering::Relaxed)
+            || task_artifact_generation != shared.artifact_generation.load(Ordering::Relaxed)
+            || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+            || !thumb_task_file_snapshot_matches(task)
+        {
+            return None;
+        }
+
+        match output.status {
+            RarPageMapFastStatus::Ready => {
+                return Some(DeferredPageMap::Ready(PageMapReadyPersistRequest {
+                    book_id: task.book_id.clone(),
+                    source_path: Arc::clone(&task.path),
+                    source_revision: source_revision.clone(),
+                    task_generation,
+                    task_artifact_generation,
+                    task_book_artifact_generation: task.book_artifact_generation,
+                    page_map: BookPageMap::new(source_revision.clone(), output.pages),
+                    page_map_cache,
+                }));
+            }
+            RarPageMapFastStatus::RequiresComplete(_) => {
+                let request = build_page_map_complete_request(
+                    task,
+                    source_revision,
+                    shared,
+                    task_generation,
+                    page_map_cache,
+                );
+                return shared
+                    .page_map_coordinator
+                    .reserve_page_map_complete_request(&request)
+                    .then_some(DeferredPageMap::Complete { request });
+            }
+            RarPageMapFastStatus::Failed(_) => {
+                shared
+                    .page_map_coordinator
+                    .record_page_map_terminal_failure(
+                        &task.book_id,
+                        source_revision,
+                        task_generation,
+                        task_artifact_generation,
+                        task.book_artifact_generation,
+                    );
+                return None;
+            }
+        }
+    }
+
+    let request = build_page_map_complete_request(
+        task,
+        source_revision,
+        shared,
+        task_generation,
+        page_map_cache,
+    );
+    shared
+        .page_map_coordinator
+        .reserve_page_map_complete_request(&request)
+        .then_some(DeferredPageMap::Complete { request })
 }
 
 fn page_map_cache_miss_deferred_for_task(

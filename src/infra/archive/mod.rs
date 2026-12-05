@@ -34,6 +34,7 @@ pub enum CbzRebuildArchiveEntryKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CbzRebuildArchiveEntry {
+    pub archive_index: usize,
     pub name: String,
     pub kind: CbzRebuildArchiveEntryKind,
 }
@@ -120,14 +121,25 @@ pub fn collect_cbz_rebuild_archive_selection(
         BookSourceKind::Unsupported => anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr"),
     };
 
+    select_cbz_rebuild_archive_entries(archive_entries, delete_entries)
+}
+
+pub(crate) fn select_cbz_rebuild_archive_entries(
+    archive_entries: Vec<CbzRebuildArchiveEntry>,
+    delete_entries: &[String],
+) -> Result<CbzRebuildArchiveSelection> {
     let requested_delete_names: HashSet<&str> = delete_entries.iter().map(String::as_str).collect();
 
     for requested_name in &requested_delete_names {
-        if !archive_entries
+        let matches = archive_entries
             .iter()
-            .any(|entry| entry.name.as_str() == *requested_name)
-        {
+            .filter(|entry| entry.name.as_str() == *requested_name)
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
             anyhow::bail!("cbz rebuild delete entry not found: {}", requested_name);
+        }
+        if matches.len() > 1 {
+            anyhow::bail!("cbz rebuild delete entry is ambiguous: {}", requested_name);
         }
     }
 
@@ -160,6 +172,77 @@ pub fn collect_cbz_rebuild_archive_selection(
     })
 }
 
+pub(super) fn validate_cbz_rebuild_archive_selection(
+    archive_entries: &[CbzRebuildArchiveEntry],
+    selection: &CbzRebuildArchiveSelection,
+) -> Result<()> {
+    if selection.keep_entries.len() + selection.delete_entries.len() != archive_entries.len() {
+        anyhow::bail!("cbz rebuild selection does not cover the complete archive");
+    }
+
+    for (index, entry) in archive_entries.iter().enumerate() {
+        if entry.archive_index != index {
+            anyhow::bail!("cbz rebuild archive returned a nonsequential entry index");
+        }
+    }
+
+    let mut selected = vec![false; archive_entries.len()];
+    let mut kept_image_count = 0usize;
+    for (label, entries, allow_images) in [
+        ("kept", selection.keep_entries.as_slice(), true),
+        ("deleted", selection.delete_entries.as_slice(), false),
+    ] {
+        let mut previous_index = None;
+        for entry in entries {
+            let index = entry.archive_index;
+            let Some(current) = archive_entries.get(index) else {
+                anyhow::bail!("cbz rebuild {label} entry has an invalid archive index");
+            };
+            if current != entry {
+                anyhow::bail!(
+                    "cbz rebuild source changed at archive index {index}: expected {:?}, found {:?}",
+                    entry,
+                    current
+                );
+            }
+            if previous_index.is_some_and(|previous| previous >= index) {
+                anyhow::bail!("cbz rebuild {label} entries are not in archive order");
+            }
+            previous_index = Some(index);
+            if selected[index] {
+                anyhow::bail!("cbz rebuild selection contains archive index {index} twice");
+            }
+            selected[index] = true;
+
+            if allow_images {
+                if entry.kind == CbzRebuildArchiveEntryKind::Image {
+                    kept_image_count += 1;
+                }
+            } else if entry.kind != CbzRebuildArchiveEntryKind::Image {
+                anyhow::bail!("cbz rebuild can delete only image entries");
+            } else if archive_entries
+                .iter()
+                .filter(|candidate| candidate.name == entry.name)
+                .count()
+                != 1
+            {
+                anyhow::bail!("cbz rebuild delete entry is ambiguous: {}", entry.name);
+            }
+        }
+    }
+
+    if selected.iter().any(|selected| !selected) {
+        anyhow::bail!("cbz rebuild selection omits one or more archive entries");
+    }
+    if kept_image_count != selection.remaining_image_entry_count {
+        anyhow::bail!("cbz rebuild remaining image count does not match the selection");
+    }
+    if kept_image_count == 0 {
+        anyhow::bail!("cbz rebuild would leave no image entries");
+    }
+    Ok(())
+}
+
 pub fn write_cbz_rebuild_tmp_archive(
     input_path: &Path,
     tmp_path: &Path,
@@ -167,31 +250,47 @@ pub fn write_cbz_rebuild_tmp_archive(
 ) -> Result<()> {
     let mut created_tmp = false;
     let result = (|| -> Result<()> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(tmp_path)?;
-        created_tmp = true;
-
-        let mut writer = ZipWriter::new(file);
         match book_source_kind(input_path) {
-            BookSourceKind::Zip => zip::write_cbz_rebuild_keep_entries(
-                input_path,
-                &selection.keep_entries,
-                &mut writer,
-            )?,
-            BookSourceKind::Rar => rar::write_cbz_rebuild_keep_entries(
-                input_path,
-                &selection.keep_entries,
-                &mut writer,
-            )?,
+            BookSourceKind::Zip => {
+                let archive = zip::open_cbz_rebuild_archive(input_path, selection)?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(tmp_path)?;
+                created_tmp = true;
+                let mut writer = ZipWriter::new(file);
+                zip::write_cbz_rebuild_keep_entries(&archive, selection, &mut writer)?;
+                writer.finish()?;
+            }
+            BookSourceKind::Rar => {
+                #[cfg(feature = "rar")]
+                {
+                    let archive = rar::open_cbz_rebuild_archive(input_path, selection)?;
+                    rar::ensure_unique_cbz_rebuild_entry_names(&selection.keep_entries)?;
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(tmp_path)?;
+                    created_tmp = true;
+                    let writer = rar::write_cbz_rebuild_keep_entries(
+                        &archive,
+                        selection,
+                        ZipWriter::new(file),
+                    )?;
+                    writer.finish()?;
+                }
+                #[cfg(not(feature = "rar"))]
+                {
+                    let _ = rar::list_cbz_rebuild_entries(input_path)?;
+                    anyhow::bail!("RAR support is disabled; rebuild with --features rar");
+                }
+            }
             BookSourceKind::Epub => anyhow::bail!("cbz rebuild does not support epub"),
             BookSourceKind::Folder => anyhow::bail!("cbz rebuild does not support folders"),
             BookSourceKind::Unsupported => {
                 anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr")
             }
         }
-        writer.finish()?;
         Ok(())
     })();
 

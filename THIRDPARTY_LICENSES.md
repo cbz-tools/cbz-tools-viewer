@@ -125,59 +125,16 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## UnRAR
+## rars
 
-- Purpose: RAR/CBR listing and extraction backend
-- Role: The `unrar_sys` crate compiles the bundled UnRAR source into the application through static linking
-- Note: Not used to recreate or implement the RAR compression algorithm
-- Distribution: No external UnRAR DLL is distributed or loaded
-- External runtime files `UnRAR64.dll` / `UnRAR.dll` are not distributed or loaded
-- License: UnRAR is used under the following notice from `unrar_sys/vendor/unrar/license.txt`:
-
-```text
- ******    *****   ******   UnRAR - free utility for RAR archives
- **   **  **   **  **   **  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
- ******   *******  ******    License for use and distribution of
- **   **  **   **  **   **   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
- **   **  **   **  **   **         FREE portable version
-                                   ~~~~~~~~~~~~~~~~~~~~~
-
-      The source code of UnRAR utility is freeware. This means:
-
-   1. All copyrights to RAR and the utility UnRAR are exclusively
-      owned by the author - Alexander Roshal.
-
-   2. UnRAR source code may be used in any software to handle
-      RAR archives without limitations free of charge, but cannot be
-      used to develop RAR (WinRAR) compatible archiver and to
-      re-create RAR compression algorithm, which is proprietary.
-      Distribution of modified UnRAR source code in separate form
-      or as a part of other software is permitted, provided that
-      full text of this paragraph, starting from "UnRAR source code"
-      words, is included in license, or in documentation if license
-      is not available, and in source code comments of resulting package.
-
-   3. The UnRAR utility may be freely distributed. It is allowed
-      to distribute UnRAR inside of other software packages.
-
-   4. THE RAR ARCHIVER AND THE UnRAR UTILITY ARE DISTRIBUTED "AS IS".
-      NO WARRANTY OF ANY KIND IS EXPRESSED OR IMPLIED.  YOU USE AT
-      YOUR OWN RISK. THE AUTHOR WILL NOT BE LIABLE FOR DATA LOSS,
-      DAMAGES, LOSS OF PROFITS OR ANY OTHER KIND OF LOSS WHILE USING
-      OR MISUSING THIS SOFTWARE.
-
-   5. Installing and using the UnRAR utility signifies acceptance of
-      these terms and conditions of the license.
-
-   6. If you don't agree with terms of the license you must remove
-      UnRAR files from your storage devices and cease to use the
-      utility.
-
-      Thank you for your interest in RAR and UnRAR.
-
-
-                                            Alexander L. Roshal
-```
+- Purpose: RAR/CBR archive listing, reading, Library thumbnails, Page Map SLOW, and CBZ rebuilding
+- Package: `rars 0.13.2`, pinned exactly in `Cargo.toml` and `Cargo.lock`
+- Source: [bitplane/rars](https://github.com/bitplane/rars), tag `v0.13.2`, commit `c5fafb98ffe7655494f2e278dab0bb8ffba410ce`
+- Crates.io archive SHA-256: `1847bb2911a4a532744c10fd7a4eb9c94a287c0e0ae8abb374586993b45cf1e5` (matched the registry API checksum and downloaded crate)
+- License: Apache-2.0; upstream license text is `COPYING` at the source tag. The complete Apache-2.0 notice is included in `assets/fonts/Apache-2.0.txt`.
+- Build/runtime: pure Rust; no bundled native UnRAR source, C build, UnRAR DLL, or `unrar_sys` FFI. The product keeps its default `rar` feature and enables only `cjk-names` and `encryption` from `rars`; crate default features are disabled.
+- Dependency license scan: the locked `rars` dependency closure for the `x86_64-pc-windows-msvc` target with `gpui-ui,rar` selected contains 47 package records. Their Cargo metadata lists MIT/Apache-2.0, MIT-only, Unlicense/MIT, CC0/MIT-0/Apache-2.0, Unicode-3.0, and the combined Apache-2.0/MIT/BSD-3-Clause terms for `encoding_rs`. An unfiltered all-target metadata scan also includes `r-efi` under LGPL-2.1-or-later through a non-Windows target dependency; it is outside this Windows target closure. Cargo metadata is a package-level license inventory, not a substitute for checking the corresponding license texts and notices.
+- Source provenance: the upstream author's [development account](https://bitplane.net/log/2026/05/rars/) describes research based on `unar`, `libarchive`, `UNRARLIB`, other public material, reverse engineering of official RAR binaries, and LLM-assisted documentation work. The tag, registry checksum, and license verify package identity and declared terms; they do not establish line-by-line code origin or clean-room provenance. A file-level provenance and legal review has not been completed, so source-origin and redistribution questions remain unresolved.
 
 ## dav1d DLL
 
@@ -202,10 +159,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 - Purpose: Representative-frame extraction from VideoFile through `ff-sys` RAII APIs
 - Distribution method: `build.rs` prepares the **dynamically linked** FFmpeg runtime DLLs from vcpkg `x64-windows`; the release launcher embeds the allowlisted runtime closure and extracts it next to the core executable
-- Build dependency: `ffmpeg:x64-windows` (FFmpeg 7/8-compatible `ff-sys` development libraries) and LLVM/libclang for bindgen
+- Build dependency: `ffmpeg:x64-windows` (FFmpeg 9.0.3 `ff-sys` development libraries) and LLVM/libclang for bindgen
 - Build policy: GPL and nonfree FFmpeg features are not enabled
 - License: FFmpeg is used under an LGPL 2.1-or-later configuration. At distribution time, the applicable LGPL/source notices for the bundled DLLs and the notices for vcpkg dependency components are retained
-- Source: https://ffmpeg.org/ and https://github.com/microsoft/vcpkg/tree/master/ports/ffmpeg
+- Source: https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz and https://github.com/microsoft/vcpkg/tree/114d9fe62faf35856b45cf55cb93b57028a45d63/ports/ffmpeg (with `scripts/ffmpeg-9.0.3.patch` applied)
 - Placement policy: Only the five families `avcodec-*`, `avformat-*`, `avutil-*`, `swresample-*`, and `swscale-*` are copied to `target/<profile>/` as an allowlist based on the actual binary's PE import closure and included in the release package
 - `avfilter-*` is retained in vcpkg as a link-time development dependency of the current `ff-sys`, but it is not part of the runtime dependency closure of `cbz-viewer.exe` and is therefore not distributed
 - Linking: vcpkg `x64-windows` dynamic/shared build. Static linking is not used

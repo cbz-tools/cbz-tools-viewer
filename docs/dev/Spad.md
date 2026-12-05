@@ -222,8 +222,7 @@ SPADは次を行わない。
 
 ```text
 Page Mapの新規作成
-ZIP / Folder / EPUB FAST生成
-RAR slow complete
+Library Page Map FAST / SLOW生成
 Viewer bootstrapのSPADからの直接利用
 ```
 

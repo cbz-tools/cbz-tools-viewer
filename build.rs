@@ -222,6 +222,7 @@ fn maybe_copy_ffmpeg_runtime_dlls() {
             );
         }
         let source = &candidates[index][0];
+        println!("cargo:rerun-if-changed={}", source.display());
         let file_name = source.file_name().unwrap_or_else(|| {
             panic!("FFmpeg runtime path has no file name: {}", source.display())
         });

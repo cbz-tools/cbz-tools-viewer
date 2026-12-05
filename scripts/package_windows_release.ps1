@@ -12,37 +12,18 @@ param(
 $ErrorActionPreference = "Stop"
 
 $packageName = "cbz-tools-viewer-$Version-windows-x64"
-$stageDir = Join-Path $OutputDir $packageName
 $zipPath = Join-Path $OutputDir "$packageName.zip"
 $vcpkgRoot = if ([string]::IsNullOrWhiteSpace($env:VCPKG_ROOT)) { "C:\vcpkg" } else { $env:VCPKG_ROOT }
 $ffmpegShareDir = Join-Path $vcpkgRoot "installed/x64-windows/share/ffmpeg"
 
-function Copy-File {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string]$Source,
-
-    [Parameter(Mandatory = $true)]
-    [string]$Destination
-  )
-
-  $parent = Split-Path $Destination -Parent
-  if ($parent) {
-    New-Item -ItemType Directory -Force -Path $parent | Out-Null
-  }
-  Copy-Item $Source $Destination -Force
+if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*$') { throw "Invalid package version: $Version" }
+$spdxPath = Join-Path $ffmpegShareDir "vcpkg.spdx.json"
+$spdx = Get-Content -LiteralPath $spdxPath -Raw | ConvertFrom-Json
+$ffmpeg = @($spdx.packages | Where-Object name -eq "ffmpeg")
+if ($ffmpeg.Count -ne 1 -or $ffmpeg[0].versionInfo -ne "9.0.3" -or
+    $ffmpeg[0].licenseConcluded -ne "LGPL-2.1-or-later") {
+  throw "Release packaging requires the FFmpeg 9.0.3 LGPL SDK; found $($ffmpeg.versionInfo) under $vcpkgRoot"
 }
-
-if (Test-Path $stageDir) {
-  Remove-Item $stageDir -Recurse -Force
-}
-if (Test-Path $zipPath) {
-  Remove-Item $zipPath -Force
-}
-
-New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-
-Copy-File (Join-Path $Workspace "target/release/cbz-viewer.exe") (Join-Path $stageDir "cbz-viewer.exe")
 
 $runtimeDir = Join-Path $Workspace "target/release"
 $corePath = Join-Path $runtimeDir "cbz-viewer-core.exe"
@@ -66,37 +47,35 @@ foreach ($component in @('avcodec', 'avformat', 'avutil', 'swresample', 'swscale
   if ($matches.Count -ne 1) {
     throw "Expected exactly one staged FFmpeg runtime DLL for $component, found $($matches.Count)"
   }
-}
-
-$rootDlls = @(Get-ChildItem -LiteralPath $stageDir -File -ErrorAction SilentlyContinue |
-  Where-Object { $_.Extension -ieq ".dll" })
-if ($rootDlls.Count -gt 0) {
-  throw "Runtime DLLs must remain embedded by the launcher and absent from the package root: $($rootDlls.Name -join ', ')"
-}
-
-Copy-File (Join-Path $Workspace "README.md") (Join-Path $stageDir "README.md")
-Copy-File (Join-Path $Workspace "README.ja.md") (Join-Path $stageDir "README.ja.md")
-Copy-File (Join-Path $Workspace "THIRDPARTY_LICENSES.md") (Join-Path $stageDir "THIRDPARTY_LICENSES.md")
-Copy-File (Join-Path $Workspace "LICENSE") (Join-Path $stageDir "LICENSE")
-Copy-File (Join-Path $Workspace "third_party/dav1d/LICENSE") (Join-Path $stageDir "third_party/dav1d/LICENSE")
-Copy-File (Join-Path $ffmpegShareDir "copyright") (Join-Path $stageDir "third_party/ffmpeg/copyright")
-Copy-File (Join-Path $ffmpegShareDir "vcpkg.spdx.json") (Join-Path $stageDir "third_party/ffmpeg/vcpkg.spdx.json")
-
-Compress-Archive -Path $stageDir -DestinationPath $zipPath
-
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
-try {
-  $packageRoot = "$packageName/"
-  $rootDllEntries = @($archive.Entries | Where-Object {
-    $_.FullName.StartsWith($packageRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
-      $_.FullName.Substring($packageRoot.Length) -notmatch '/' -and
-      $_.Name -match '\.dll$'
-  })
-  if ($rootDllEntries.Count -gt 0) {
-    throw "Release ZIP contains DLLs at its root: $($rootDllEntries.FullName -join ', ')"
+  $sdkDll = Join-Path $vcpkgRoot "installed/x64-windows/bin/$($matches[0].Name)"
+  if ((Get-FileHash -LiteralPath $matches[0].FullName).Hash -ne (Get-FileHash -LiteralPath $sdkDll).Hash) {
+    throw "Release DLL $($matches[0].Name) differs from the FFmpeg 9.0.3 SDK; rebuild before packaging"
   }
 }
+
+$files = [ordered]@{
+  "cbz-viewer.exe" = Join-Path $runtimeDir "cbz-viewer.exe"
+  "README.md" = Join-Path $Workspace "README.md"
+  "README.ja.md" = Join-Path $Workspace "README.ja.md"
+  "THIRDPARTY_LICENSES.md" = Join-Path $Workspace "THIRDPARTY_LICENSES.md"
+  "LICENSE" = Join-Path $Workspace "LICENSE"
+  "third_party/dav1d/LICENSE" = Join-Path $Workspace "third_party/dav1d/LICENSE"
+  "third_party/ffmpeg/copyright" = Join-Path $ffmpegShareDir "copyright"
+  "third_party/ffmpeg/vcpkg.spdx.json" = $spdxPath
+}
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+$tempZip = "$zipPath.$([guid]::NewGuid().ToString('N')).tmp"
+try {
+  $archive = [IO.Compression.ZipFile]::Open($tempZip, [IO.Compression.ZipArchiveMode]::Create)
+  try {
+    [void]$archive.CreateEntry("$packageName/third_party/")
+    foreach ($entry in $files.GetEnumerator()) {
+      [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $entry.Value, "$packageName/$($entry.Key)")
+    }
+  }
+  finally { $archive.Dispose() }
+  [IO.File]::Move($tempZip, $zipPath, $true)
+}
 finally {
-  $archive.Dispose()
+  if (Test-Path -LiteralPath $tempZip -PathType Leaf) { Remove-Item -LiteralPath $tempZip -Force }
 }

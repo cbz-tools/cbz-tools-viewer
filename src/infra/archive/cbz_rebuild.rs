@@ -27,6 +27,17 @@ pub(crate) fn prepare_cbz_rebuild_tmp(
     plan: CbzRebuildPlan,
 ) -> anyhow::Result<CbzRebuildPreparedTmp> {
     validate_cbz_rebuild_plan_paths(&plan).map_err(anyhow::Error::from)?;
+
+    #[cfg(feature = "rar")]
+    if super::book_source_kind(&plan.input_path) == super::BookSourceKind::Rar {
+        let selection = super::rar::prepare_cbz_rebuild_tmp_archive(
+            &plan.input_path,
+            &plan.tmp_path,
+            &plan.delete_entries,
+        )?;
+        return Ok(CbzRebuildPreparedTmp { plan, selection });
+    }
+
     let selection = collect_cbz_rebuild_archive_selection(&plan.input_path, &plan.delete_entries)?;
     write_cbz_rebuild_tmp_archive(&plan.input_path, &plan.tmp_path, &selection)?;
     Ok(CbzRebuildPreparedTmp { plan, selection })

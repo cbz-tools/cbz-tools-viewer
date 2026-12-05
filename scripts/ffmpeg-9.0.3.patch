@@ -1,0 +1,112 @@
+diff --git a/ffmpeg/0052-fix-disable-unstable-swscale-link.patch b/ffmpeg/0052-fix-disable-unstable-swscale-link.patch
+index cdee3bb..88eaf05 100644
+--- a/ffmpeg/0052-fix-disable-unstable-swscale-link.patch
++++ b/ffmpeg/0052-fix-disable-unstable-swscale-link.patch
+@@ -1,25 +1,3 @@
+-diff --git a/libswscale/format.c b/libswscale/format.c
+-index 0f0639f..30cb3cc 100644
+---- a/libswscale/format.c
+-+++ b/libswscale/format.c
+-@@ -1339,6 +1339,8 @@ linear_mat3(const AVRational m00, const AVRational m01, const AVRational m02,
+-     return c;
+- }
+- 
+-+#endif
+-+
+- void ff_sws_chroma_pos(const SwsFormat *fmt, bool *incomplete,
+-                        int *out_x_pos, int *out_y_pos)
+- {
+-@@ -1375,6 +1377,8 @@ void ff_sws_chroma_pos(const SwsFormat *fmt, bool *incomplete,
+-     *out_x_pos = x_pos;
+-     *out_y_pos = y_pos;
+- }
+-+
+-+#if CONFIG_UNSTABLE
+- 
+- int ff_sws_decode_colors(SwsContext *ctx, SwsPixelType type,
+-                          SwsOpList *ops, const SwsFormat *fmt, bool *incomplete)
+ diff --git a/libswscale/graph.c b/libswscale/graph.c
+ index 5b14a9c..e3e0736 100644
+ --- a/libswscale/graph.c
+diff --git a/ffmpeg/portfile.cmake b/ffmpeg/portfile.cmake
+index 484dc92..230d0e3 100644
+--- a/ffmpeg/portfile.cmake
++++ b/ffmpeg/portfile.cmake
+@@ -1,9 +1,12 @@
+-vcpkg_from_github(
+-    OUT_SOURCE_PATH SOURCE_PATH
+-    REPO ffmpeg/ffmpeg
+-    REF "n${VERSION}"
+-    SHA512 41aa687cec4e93d0ffde21ea96faa48e4344fda0e9d2c9c71adfb68fedadf03beb274ec712eb1e082bf64fdcee87c55a47bb5c78d5193934be3f3f06e5e792b2
+-    HEAD_REF master
++vcpkg_download_distfile(FFMPEG_SOURCE_ARCHIVE
++    URLS "https://ffmpeg.org/releases/ffmpeg-${VERSION}.tar.xz"
++    FILENAME "ffmpeg-${VERSION}.tar.xz"
++    SHA512 028458a64e990bf9a042a69688eee1ee17d14878398f813e0d99700a2cb38fc420640967f78e037f3ac3f67e02452b638940ac0705828d7ae038d191a420a4b7
++)
++
++vcpkg_extract_source_archive(SOURCE_PATH
++    ARCHIVE "${FFMPEG_SOURCE_ARCHIVE}"
++    SOURCE_BASE "ffmpeg-${VERSION}"
+     PATCHES
+         0003-fix-windowsinclude.patch
+         0004-dependencies.patch
+diff --git a/ffmpeg/vcpkg.json b/ffmpeg/vcpkg.json
+index 7c370d5..478ec54 100644
+--- a/ffmpeg/vcpkg.json
++++ b/ffmpeg/vcpkg.json
+@@ -1,13 +1,13 @@
+ {
+   "name": "ffmpeg",
+-  "version": "9.0.1",
+-  "port-version": 1,
++  "version": "9.0.3",
++  "port-version": 0,
+   "description": [
+     "A library to decode, encode, transcode, mux, demux, stream, filter and play pretty much anything that humans and machines have created.",
+     "FFmpeg is the leading multimedia framework, able to decode, encode, transcode, mux, demux, stream, filter and play pretty much anything that humans and machines have created. It supports the most obscure ancient formats up to the cutting edge. No matter if they were designed by some standards committee, the community or a corporation. It is also highly portable: FFmpeg compiles, runs, and passes our testing infrastructure FATE across Linux, Mac OS X, Microsoft Windows, the BSDs, Solaris, etc. under a wide variety of build environments, machine architectures, and configurations."
+   ],
+   "homepage": "https://ffmpeg.org",
+-  "license": null,
++  "license": "LGPL-2.1-or-later",
+   "dependencies": [
+     {
+       "name": "ffmpeg-bin2c",
+diff --git a/ffmpeg-bin2c/portfile.cmake b/ffmpeg-bin2c/portfile.cmake
+index 96e0336..e73b098 100644
+--- a/ffmpeg-bin2c/portfile.cmake
++++ b/ffmpeg-bin2c/portfile.cmake
+@@ -1,12 +1,15 @@
+ set(VCPKG_POLICY_EMPTY_INCLUDE_FOLDER enabled)
+ set(VCPKG_BUILD_TYPE release)  # host tool for building ffmpeg
+ 
+-vcpkg_from_github(
+-    OUT_SOURCE_PATH SOURCE_PATH
+-    REPO ffmpeg/ffmpeg
+-    REF "n${VERSION}"
+-    SHA512 41aa687cec4e93d0ffde21ea96faa48e4344fda0e9d2c9c71adfb68fedadf03beb274ec712eb1e082bf64fdcee87c55a47bb5c78d5193934be3f3f06e5e792b2
+-    HEAD_REF master
++vcpkg_download_distfile(FFMPEG_SOURCE_ARCHIVE
++    URLS "https://ffmpeg.org/releases/ffmpeg-${VERSION}.tar.xz"
++    FILENAME "ffmpeg-${VERSION}.tar.xz"
++    SHA512 028458a64e990bf9a042a69688eee1ee17d14878398f813e0d99700a2cb38fc420640967f78e037f3ac3f67e02452b638940ac0705828d7ae038d191a420a4b7
++)
++
++vcpkg_extract_source_archive(SOURCE_PATH
++    ARCHIVE "${FFMPEG_SOURCE_ARCHIVE}"
++    SOURCE_BASE "ffmpeg-${VERSION}"
+ )
+ 
+ file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/ffbuild")
+diff --git a/ffmpeg-bin2c/vcpkg.json b/ffmpeg-bin2c/vcpkg.json
+index 7f7b1fd..2fba70c 100644
+--- a/ffmpeg-bin2c/vcpkg.json
++++ b/ffmpeg-bin2c/vcpkg.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "ffmpeg-bin2c",
+-  "version": "9.0.1",
++  "version": "9.0.3",
+   "description": "Host tool bin2c for FFmpeg build",
+   "license": "MIT",
+   "supports": "native",

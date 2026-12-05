@@ -413,7 +413,16 @@ EXIFチャンクまで最大1 MiBを調べる。ZIP / CBZのWebP probeが Invali
 SLOWは全体を読み、実体に基づいて形式・寸法を取得し、解析できない入力は従来どおり失敗する。
 ZIP構造・ローカルヘッダー・Deflate展開の読み取りエラーはFAST失敗として保持し、WebP probe結果で
 隠さない。FolderBook / EPUB は既存のFAST読み取り方式と読書順を保ったまま同じprobeを使う。
-RAR / CBRは従来どおりSLOW Page Mapを維持する。
+
+RAR / CBR のFAST生成はLibraryだけで行う。非solid・非暗号化・単一volumeに限り、stored画像は
+memberの先頭から直接読み、圧縮RAR5 family画像は`rars`のnative streaming readerで寸法が確定した時点で
+readerをdropする。圧縮RAR4、solid / encrypted / multipart、JPEG / PNG / WebP以外、または
+1 MiB以内に確定できない本はRequiresCompleteとし、すべての部分結果を破棄して既存SLOWへ回す。
+streaming readerはbuffered decode limit 0、decode workers 0、thread数1、dictionary上限64 MiB、reader
+workspace上限72 MiBで処理する。rars 0.13.2はRAR5とRAR7を同じ`Rar50Plus` familyとして公開し、
+正確なarchive versionを識別するAPIを持たないため、圧縮FASTはこのfamilyを対象にする。RAR7を除外するには
+rars側のversion APIが必要である。FASTは画像本文の完全性検査をしない。archive・I/O・decodeの実エラーと
+JPEG / PNGのinvalid headerはFailedとして保持し、SLOWへ置き換えない。
 
 ```text
 FAST Page Map
@@ -518,7 +527,8 @@ SLOW Page Mapでは、軽量メタデータだけではなく、より重い読�
 この経路はサムネイル生成より時間がかかる可能性がある。
 
 SLOW Page Map の予約・実行・完了通知は PageMapCoordinator で調整する。
-RAR / CBR は引き続きこの低速枠の Page Map 経路で扱い、FAST 経路へ一般化しない。
+RAR / CBR のSLOWは、FASTがRequiresCompleteを返す本だけを扱う。FAST対象となるRAR/CBRを
+SLOW経路へ一般化せず、予約済みの低速枠は既存どおり維持する。
 
 そのため、Library表示や読書開始を妨げてはいけない。
 
@@ -614,7 +624,7 @@ ZIP / CBZ
   => archive内画像をnatural sortした順序
 
 RAR / CBR
-  => readerが使うarchive page order
+  => 画像名natural sort順（同順位はarchive index順）
 
 FolderBook
   => readerが使うフォルダ内画像順

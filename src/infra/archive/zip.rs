@@ -25,7 +25,7 @@ use crate::infra::image::page_map::{
 use crate::util::{archive_path::is_supported_image_name, natural_sort};
 
 use super::{
-    BookReader, CbzRebuildArchiveEntry, CbzRebuildArchiveEntryKind,
+    BookReader, CbzRebuildArchiveEntry, CbzRebuildArchiveEntryKind, CbzRebuildArchiveSelection,
     page_map::{
         ZipPageMapIssueReason, ZipPageMapSlowFailureReason, ZipPageMapSlowReason,
         page_map_format_for_name,
@@ -336,10 +336,25 @@ impl ZipReader {
 
 pub(crate) fn list_cbz_rebuild_entries(path: &Path) -> Result<Vec<CbzRebuildArchiveEntry>> {
     let core = ZipArchiveCore::open(path)?;
-    Ok(core
-        .entries()
+    Ok(cbz_rebuild_entries_for_archive(&core))
+}
+
+pub(crate) fn open_cbz_rebuild_archive(
+    path: &Path,
+    selection: &CbzRebuildArchiveSelection,
+) -> Result<ZipArchiveCore> {
+    let core = ZipArchiveCore::open(path)?;
+    let entries = cbz_rebuild_entries_for_archive(&core);
+    super::validate_cbz_rebuild_archive_selection(&entries, selection)?;
+    Ok(core)
+}
+
+fn cbz_rebuild_entries_for_archive(core: &ZipArchiveCore) -> Vec<CbzRebuildArchiveEntry> {
+    core.entries()
         .iter()
-        .map(|entry| CbzRebuildArchiveEntry {
+        .enumerate()
+        .map(|(archive_index, entry)| CbzRebuildArchiveEntry {
+            archive_index,
             name: entry.name.to_string(),
             kind: if entry.is_dir {
                 CbzRebuildArchiveEntryKind::Directory
@@ -349,22 +364,21 @@ pub(crate) fn list_cbz_rebuild_entries(path: &Path) -> Result<Vec<CbzRebuildArch
                 CbzRebuildArchiveEntryKind::NonImage
             },
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn write_cbz_rebuild_keep_entries<W: Write + Seek>(
-    path: &Path,
-    keep_entries: &[CbzRebuildArchiveEntry],
+    core: &ZipArchiveCore,
+    selection: &CbzRebuildArchiveSelection,
     writer: &mut ZipWriter<W>,
 ) -> Result<()> {
-    let core = ZipArchiveCore::open(path)?;
-    for entry in keep_entries {
+    for entry in &selection.keep_entries {
         match entry.kind {
             CbzRebuildArchiveEntryKind::Directory => {
                 write_cbz_rebuild_directory_entry(writer, &entry.name)?;
             }
             CbzRebuildArchiveEntryKind::Image | CbzRebuildArchiveEntryKind::NonImage => {
-                let bytes = core.read_entry_by_name(&entry.name)?;
+                let bytes = core.read_entry_by_index(entry.archive_index)?;
                 write_cbz_rebuild_file_entry(writer, &entry.name, &bytes)?;
             }
         }

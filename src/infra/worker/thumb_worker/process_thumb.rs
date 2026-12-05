@@ -180,6 +180,20 @@ pub(super) fn process_thumb(
         true,
     );
     let task_artifact_generation = context.shared.artifact_generation.load(Ordering::Relaxed);
+    let page_map = if !context.page_map_cached && !context.page_map_failed {
+        context.page_map_cache.and_then(|cache| {
+            page_map_miss_deferred_for_task(
+                &task,
+                context.source_revision,
+                context.shared,
+                context.generation,
+                context.task_generation,
+                Arc::clone(cache),
+            )
+        })
+    } else {
+        None
+    };
     let deferred = DeferredCache {
         generation: Arc::clone(context.generation),
         artifact_generation: Arc::clone(&context.shared.artifact_generation),
@@ -196,28 +210,7 @@ pub(super) fn process_thumb(
         modified: task.expected_modified,
         thumb: webp.map(DeferredThumbWrite::new),
         is_video_thumbnail: false,
-        page_map: if !context.page_map_cached && !context.page_map_failed {
-            context.page_map_cache.and_then(|cache| {
-                let request = build_page_map_complete_request(
-                    &task,
-                    context.source_revision,
-                    context.shared,
-                    context.task_generation,
-                    Arc::clone(cache),
-                );
-                if context
-                    .shared
-                    .page_map_coordinator
-                    .reserve_page_map_complete_request(&request)
-                {
-                    Some(DeferredPageMap::Complete { request })
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        },
+        page_map,
     };
     (context.attach_page_map_cache_hit)((msg, Some(deferred)), context.page_map_cache_hit.take())
 }
