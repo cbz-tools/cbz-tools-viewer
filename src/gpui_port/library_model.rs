@@ -110,15 +110,47 @@ fn sort_library_entry_indices(
         let comparison = match sort_key {
             SortKey::NameNatural => crate::util::natural_sort::compare(a.title(), b.title()),
             SortKey::Modified => a.modified().cmp(&b.modified()),
+            SortKey::Extension => {
+                let extension_order = compare_library_extensions(a, b);
+                if extension_order == std::cmp::Ordering::Equal {
+                    crate::util::natural_sort::compare(a.title(), b.title())
+                } else {
+                    if sort_order == &SortOrder::Desc {
+                        extension_order.reverse()
+                    } else {
+                        extension_order
+                    }
+                }
+            }
             SortKey::Size => a.size().cmp(&b.size()),
             SortKey::PageCount => a.page_count().cmp(&b.page_count()),
         };
-        if sort_order == &SortOrder::Desc {
+        if sort_key != &SortKey::Extension && sort_order == &SortOrder::Desc {
             comparison.reverse()
         } else {
             comparison
         }
     });
+}
+
+fn compare_library_extensions(left: &LibraryEntry, right: &LibraryEntry) -> std::cmp::Ordering {
+    fn extension(entry: &LibraryEntry) -> Cow<'_, str> {
+        if matches!(entry, LibraryEntry::Folder(_) | LibraryEntry::FolderBook(_)) {
+            Cow::Borrowed("")
+        } else {
+            entry
+                .path()
+                .extension()
+                .map(|extension| extension.to_string_lossy())
+                .unwrap_or(Cow::Borrowed(""))
+        }
+    }
+
+    let left = extension(left);
+    let right = extension(right);
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
 }
 
 /// The complete sorted entry order supplies adjacent-book navigation, including
@@ -598,6 +630,35 @@ impl LibraryModel {
         }
     }
 
+    pub(crate) fn replace_book_settings_after_archive_edit(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+    ) -> anyhow::Result<()> {
+        let old_settings_path = book_settings_path_ref(old_path).to_path_buf();
+        let new_settings_path = book_settings_path_ref(new_path).to_path_buf();
+        let old_cover = self.book_settings.get(&old_settings_path).cover_setting;
+        let old_reading = self.book_settings.get(&old_settings_path).reading_state;
+        let old_target_cover = self.book_settings.get(&new_settings_path).cover_setting;
+        let old_target_reading = self.book_settings.get(&new_settings_path).reading_state;
+        let result = self
+            .book_settings
+            .replace_path_after_archive_edit(old_path, new_path);
+        let rebuilt_settings = self.book_settings.get(&new_settings_path);
+        if old_cover != rebuilt_settings.cover_setting
+            || old_target_cover != rebuilt_settings.cover_setting
+        {
+            self.cover_settings_revision = self.cover_settings_revision.wrapping_add(1);
+        }
+        if old_reading != rebuilt_settings.reading_state
+            || old_target_reading != rebuilt_settings.reading_state
+        {
+            self.mark_filter_metadata_changed();
+            self.rebuild_filter_counts();
+        }
+        result
+    }
+
     pub(crate) fn rename_group_override(&mut self, old_path: &Path, new_path: &Path) {
         let old_key = normalize_path_for_override(old_path);
         let new_key = normalize_path_for_override(new_path);
@@ -716,45 +777,62 @@ impl LibraryModel {
         let old_navigation_books = self.navigation_books();
         let previous_navigation_books = self.previous_navigation_books.clone();
         let rebuilt_path = rebuilt_entry.path().to_path_buf();
-        let mut removed_ids = HashSet::new();
-        self.entries.retain(|entry| {
-            let remove =
+        let old_id = self
+            .entries
+            .iter()
+            .find(|entry| {
+                crate::util::path_eq::paths_equivalent_for_selection(entry.path(), old_path)
+            })
+            .and_then(Self::selection_id);
+        let rebuilt_id = Self::selection_id(&rebuilt_entry);
+        let mut replacement = Some(rebuilt_entry);
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut replaced = false;
+        for entry in self.entries.drain(..) {
+            let is_rebuilt_book =
                 crate::util::path_eq::paths_equivalent_for_selection(entry.path(), old_path)
                     || crate::util::path_eq::paths_equivalent_for_selection(
                         entry.path(),
                         rebuilt_path.as_path(),
                     );
-            if remove && let Some(id) = Self::selection_id(entry) {
-                removed_ids.insert(id);
+            if is_rebuilt_book {
+                if !replaced {
+                    if let Some(rebuilt_entry) = replacement.take() {
+                        entries.push(rebuilt_entry);
+                    }
+                    replaced = true;
+                }
+            } else {
+                entries.push(entry);
             }
-            !remove
-        });
-        self.selected.retain(|id| !removed_ids.contains(id));
-        if self
-            .primary
-            .as_ref()
-            .is_some_and(|id| removed_ids.contains(id))
-        {
-            self.primary = None;
         }
-        if self
-            .anchor
-            .as_ref()
-            .is_some_and(|id| removed_ids.contains(id))
-        {
-            self.anchor = None;
+        if let Some(rebuilt_entry) = replacement {
+            entries.push(rebuilt_entry);
+        }
+        self.entries = entries;
+
+        if let (Some(old_id), Some(rebuilt_id)) = (old_id.as_ref(), rebuilt_id.as_ref()) {
+            if self.selected.remove(old_id) {
+                self.selected.insert(rebuilt_id.clone());
+            }
+            if self.primary.as_ref() == Some(old_id) {
+                self.primary = Some(rebuilt_id.clone());
+            }
+            if self.anchor.as_ref() == Some(old_id) {
+                self.anchor = Some(rebuilt_id.clone());
+            }
         }
         self.select_all_active = false;
-        self.source_snapshots
-            .retain(|id, _| !removed_ids.contains(id));
-        self.static_page_counts
-            .retain(|id, _| !removed_ids.contains(id));
-        self.thumbnail_state_ids
-            .retain(|id| !removed_ids.contains(id));
-        self.navigation_thumbnail_failures
-            .retain(|id| !removed_ids.contains(id));
+        for id in old_id.iter().chain(rebuilt_id.iter()) {
+            self.source_snapshots.remove(id);
+            self.static_page_counts.remove(id);
+            self.thumbnail_state_ids.remove(id);
+            self.navigation_thumbnail_failures.remove(id);
+        }
 
-        if let LibraryEntry::Archive(book) = &rebuilt_entry {
+        if let Some(LibraryEntry::Archive(book)) = self.entries.iter().find(|entry| {
+            crate::util::path_eq::paths_equivalent_for_selection(entry.path(), &rebuilt_path)
+        }) {
             self.source_snapshots.insert(
                 book.id.clone(),
                 SourceSnapshot {
@@ -765,7 +843,6 @@ impl LibraryModel {
             );
             self.static_page_counts.remove(&book.id);
         }
-        self.entries.push(rebuilt_entry);
         self.entries_revision = self.entries_revision.wrapping_add(1);
         self.visible.clear();
         let new_navigation_books = self.rebuild_visible_inner(true);

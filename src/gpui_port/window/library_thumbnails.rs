@@ -335,10 +335,16 @@ impl LibraryWindow {
             thumbnail_cache_revision: self.thumbnail_store.thumbnail_cache_revision(),
         };
         let Some(plan_revision) = self.thumbnail_store.begin_background_job_rebuild(key) else {
+            if self.app_settings.library_view_mode == LibraryViewMode::Details {
+                self.publish_empty_card_priority_sets();
+            }
             return;
         };
         self.thumb_worker
             .replace_background_artifact_jobs(Vec::new(), plan_revision);
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            self.publish_empty_card_priority_sets();
+        }
         self.schedule_background_thumbnail_job_preparation(cx);
     }
 
@@ -590,12 +596,10 @@ impl LibraryWindow {
             self.replace_visible_display_tasks(Vec::new());
             return;
         }
-        let first_row = visible_rows.start.min(row_count);
-        let row_end = visible_rows.end.min(row_count).max(first_row);
-        let first = first_row.saturating_mul(geometry.columns);
-        let last = row_end
-            .saturating_mul(geometry.columns)
-            .min(self.model.visible_count());
+        let item_count = self.model.visible_count();
+        let visible_items = geometry.item_range_for_rows(visible_rows.clone(), item_count);
+        let first = visible_items.start;
+        let last = visible_items.end;
         if first >= last {
             self.thumbnail_store.invalidate_keep_plan();
             self.clear_visible_artifact_ids();
@@ -630,11 +634,9 @@ impl LibraryWindow {
         }
         let page_rows = library_grid_page_rows(viewport_height, geometry.row_pitch);
         let requested_rows = library_prefetch_row_range(visible_rows, row_count, page_rows);
-        let requested_first = requested_rows.start.saturating_mul(geometry.columns);
-        let requested_end = requested_rows
-            .end
-            .saturating_mul(geometry.columns)
-            .min(self.model.visible_count());
+        let requested_items = geometry.item_range_for_rows(requested_rows, item_count);
+        let requested_first = requested_items.start;
+        let requested_end = requested_items.end;
         for at in requested_first..requested_end {
             if let Some(entry) = self.model.visible_entry(at) {
                 card_page_map_failed(
@@ -756,8 +758,19 @@ impl LibraryWindow {
         );
     }
 
+    pub(super) fn clear_card_thumbnail_display_demand(&mut self) {
+        self.visible_artifact_reconcile_generation =
+            self.visible_artifact_reconcile_generation.wrapping_add(1);
+        self.visible_artifact_reconcile_scheduled = false;
+        self.visible_artifact_demand_key = None;
+        self.replace_visible_display_tasks(Vec::new());
+    }
+
     pub(super) fn schedule_visible_artifact_reconcile(&mut self, cx: &mut Context<Self>) {
-        let Some(geometry) = self.grid_geometry else {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            return;
+        }
+        let Some(geometry) = self.thumbnail_demand_geometry() else {
             return;
         };
         let key = self.visible_artifact_demand_key_for(geometry);
@@ -776,34 +789,40 @@ impl LibraryWindow {
                     return;
                 }
                 this.visible_artifact_reconcile_scheduled = false;
-                let Some(geometry) = this.grid_geometry else {
+                let Some(geometry) = this.thumbnail_demand_geometry() else {
                     this.visible_artifact_demand_key = None;
                     return;
                 };
                 let viewport_height = this.grid_scroll.bounds().size.height / px(1.);
-                let row_count = geometry.row_count(this.model.visible_count());
-                if row_count == 0
-                    || !viewport_height.is_finite()
-                    || viewport_height <= 0.0
-                    || !geometry.row_pitch.is_finite()
-                    || geometry.row_pitch <= 0.0
-                {
+                let scroll_offset_y = this.grid_scroll.offset().y / px(1.);
+                let Some(visible_rows) = geometry.visible_rows(
+                    scroll_offset_y,
+                    viewport_height,
+                    this.model.visible_count(),
+                ) else {
                     this.update_visible_artifact_ids_for_rows(0..0, geometry, cx);
                     this.visible_artifact_demand_key =
                         Some(this.visible_artifact_demand_key_for(geometry));
                     return;
-                }
-                let scroll_y = (-(this.grid_scroll.offset().y / px(1.))).max(0.0);
-                let first_row = (scroll_y / geometry.row_pitch).floor() as usize;
-                let end_row = ((scroll_y + viewport_height) / geometry.row_pitch)
-                    .ceil()
-                    .max(first_row.saturating_add(1) as f32) as usize;
-                this.update_visible_artifact_ids_for_rows(first_row..end_row, geometry, cx);
+                };
+                this.update_visible_artifact_ids_for_rows(visible_rows, geometry, cx);
                 this.visible_artifact_demand_key =
                     Some(this.visible_artifact_demand_key_for(geometry));
             });
         })
         .detach();
+    }
+
+    fn thumbnail_demand_geometry(&self) -> Option<LibraryGridGeometry> {
+        match self.app_settings.library_view_mode {
+            LibraryViewMode::Details => None,
+            LibraryViewMode::CardsHudOn | LibraryViewMode::CardsHudOff => self.grid_geometry,
+        }
+    }
+
+    pub(super) fn current_visible_artifact_demand_key(&self) -> Option<VisibleArtifactDemandKey> {
+        self.thumbnail_demand_geometry()
+            .map(|geometry| self.visible_artifact_demand_key_for(geometry))
     }
 
     pub(super) fn visible_artifact_demand_key_for(
@@ -820,6 +839,7 @@ impl LibraryWindow {
             viewport_height: viewport_height.to_bits(),
             visible_revision: self.model.visible_revision(),
             cache_revision: self.thumbnail_store.thumbnail_cache_revision(),
+            view_mode: self.app_settings.library_view_mode,
             thumb_width: geometry.thumb_width.to_bits(),
             thumb_height: geometry.thumb_height.to_bits(),
             columns: geometry.columns,
@@ -831,6 +851,13 @@ impl LibraryWindow {
             self.thumb_worker.set_visible_artifact_ids(HashSet::new());
         }
         self.clear_prefetch_artifact_ids();
+    }
+
+    pub(super) fn publish_empty_card_priority_sets(&mut self) {
+        self.thumbnail_store.clear_visible_artifacts();
+        self.thumbnail_store.clear_prefetch_artifacts();
+        self.thumb_worker.set_visible_artifact_ids(HashSet::new());
+        self.thumb_worker.set_prefetch_artifact_ids(HashSet::new());
     }
 
     pub(super) fn clear_prefetch_artifact_ids(&mut self) {

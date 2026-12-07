@@ -541,6 +541,8 @@ pub struct LibraryWindow {
     pub(super) last_synced_directory: String,
     pub(super) clear_path_input_pending: bool,
     pub(super) path_editing: bool,
+    pub(super) inline_rename: Option<InlineRename>,
+    pub(super) inline_rename_generation: u64,
     pub(super) pending_scan_restore: Option<(u64, LibraryNavigationEntry)>,
     pub(super) pending_drop_select: Option<PathBuf>,
     pub(super) pending_manual_reload_restore: Option<(u64, Option<PathBuf>, f32)>,
@@ -610,7 +612,6 @@ pub struct LibraryWindow {
     pub(super) pending_settings_panel_reload: Option<AppSettings>,
     // This is a viewport property, not a hard-coded file limit.
     pub(super) columns: usize,
-    pub(super) grid_available_width: f32,
     pub(super) grid_scrollbar_visible: bool,
     pub(super) grid_viewport_height: Option<f32>,
     pub(super) grid_geometry: Option<LibraryGridGeometry>,

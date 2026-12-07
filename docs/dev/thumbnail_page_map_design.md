@@ -611,6 +611,8 @@ Viewer読書セッション
 
 Page Map がなくても、Viewer は通常の読書経路で本を開く。
 
+ページ削除後に同じViewerで再開する場合、編集後のCBZからFAST Page Mapを作成してから表示する。保存済みPage Mapや失敗cacheは使わず、SLOWも実行しない。新しいPage Mapを作れない場合はarchiveのcommitを維持し、Viewerは開き直せないことを通知する。
+
 ---
 
 ## 形式ごとのPage Map生成

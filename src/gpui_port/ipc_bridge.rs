@@ -143,18 +143,6 @@ pub fn start_library_server(
                     return;
                 };
                 if let Some(response) = reply {
-                    if let LibraryToViewer::RebuildFinished {
-                        outcome:
-                            crate::domain::ipc_contract::RebuildOutcome::Committed {
-                                next: Some(adjacent),
-                                ..
-                            },
-                        ..
-                    } = &response
-                    {
-                        current_path = adjacent.path.clone();
-                        cursor = None;
-                    }
                     if let LibraryToViewer::Deleted {
                         next_path: Some(path),
                         ..

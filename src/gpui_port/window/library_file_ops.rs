@@ -81,25 +81,16 @@ impl LibraryWindow {
         visible_at: usize,
         _window: &Window,
     ) -> bool {
-        let row_height = library_grid_row_height(self.app_settings.thumb_h());
-        let row_top = (visible_at / self.columns.max(1)) as f32
-            * library_grid_row_pitch(self.app_settings.thumb_h());
-        let row_bottom = row_top + row_height;
-        let viewport_height = (self.grid_scroll.bounds().size.height / px(1.)).max(row_height);
-        let current_top = (-(self.grid_scroll.offset().y / px(1.))).max(0.0);
-        let next_top = if row_top < current_top {
-            row_top
-        } else if row_bottom > current_top + viewport_height {
-            row_bottom - viewport_height
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            library_details_reveal_index(&self.grid_scroll, visible_at)
         } else {
-            current_top
-        };
-        let scroll_changed = (next_top - current_top).abs() > 0.5;
-        if scroll_changed {
-            self.grid_scroll
-                .set_offset(point(px(0.), px(-next_top.max(0.))));
+            library_grid_reveal_index(
+                &self.grid_scroll,
+                visible_at,
+                self.columns,
+                self.app_settings.thumb_h(),
+            )
         }
-        scroll_changed
     }
 
     pub(super) fn reorder_favorite_directory_paths(
@@ -324,6 +315,153 @@ impl LibraryWindow {
         let root = self.model.root.clone();
         self.scan(root, cx);
         self.pending_path_input_selection = Some((self.scan_generation, new_path.to_path_buf()));
+    }
+
+    pub(super) fn commit_archive_rename(
+        &mut self,
+        target: &RenameTarget,
+        stem: &str,
+        cx: &mut Context<Self>,
+    ) -> RenameCommitOutcome {
+        let stem = stem.trim();
+        if !crate::infra::fs::valid_rename_stem(&target.path, stem) {
+            return RenameCommitOutcome::InvalidName;
+        }
+
+        let source_is_current = matches!(
+            self.model.entry_for_selection(&target.book_id),
+            Some(LibraryEntry::Archive(book))
+                if book.id == target.book_id
+                    && book.path.as_ref() == target.path
+                    && SourceRevision::from_file_state(book.size, Some(book.modified))
+                        == target.revision
+        );
+        let visible_target_is_current = target.visible_revision.is_none_or(|visible_revision| {
+            self.app_settings.library_view_mode == LibraryViewMode::Details
+                && self
+                    .visible_grid_index_for_id(&target.book_id, visible_revision)
+                    .is_some()
+        });
+        if !source_is_current
+            || !visible_target_is_current
+            || !rename_file_identity(&target.path).is_ok_and(|(identity, revision)| {
+                identity == target.physical_identity && revision == target.revision
+            })
+        {
+            self.status = "Rename target changed; select the file again".into();
+            cx.notify();
+            return RenameCommitOutcome::TargetChanged;
+        }
+
+        match crate::infra::fs::rename_path_with_stem(&target.path, stem) {
+            Ok(Some(new_path)) => {
+                self.after_rename(&target.path, &new_path, cx);
+                RenameCommitOutcome::Completed
+            }
+            Ok(None) => RenameCommitOutcome::Completed,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                RenameCommitOutcome::InvalidName
+            }
+            Err(error) => {
+                self.status = format!("Rename failed: {error:#}");
+                cx.notify();
+                RenameCommitOutcome::Failed
+            }
+        }
+    }
+
+    pub(super) fn migrate_book_path_after_rebuild(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let old_normalized = crate::util::path_eq::normalize_path_for_selection(old_path);
+        let new_normalized = crate::util::path_eq::normalize_path_for_selection(new_path);
+        if old_normalized == new_normalized {
+            self.clear_history_thumbnail_state_for_path(new_path, cx);
+            return;
+        }
+
+        let mut history_changed = false;
+        for entry in &mut self.model.session.history {
+            let entry_normalized = if entry.normalized_path.is_empty() {
+                crate::util::path_eq::normalize_path_for_selection(&entry.path)
+            } else {
+                entry.normalized_path.clone()
+            };
+            if entry_normalized == old_normalized {
+                entry.path = new_path.to_path_buf();
+                entry.normalized_path = new_normalized.clone();
+                history_changed = true;
+            }
+        }
+        if history_changed {
+            self.model.touch_history_revision();
+        }
+        self.reload_added_history_if_changed(cx);
+        let added_history_changed =
+            self.added_history_store
+                .update_path(&old_normalized, Some(new_path), false);
+        self.invalidate_added_history_cache();
+        if added_history_changed {
+            self.schedule_added_history_save(cx);
+        }
+        self.clear_history_thumbnail_state_for_path(old_path, cx);
+        self.clear_history_thumbnail_state_for_path(new_path, cx);
+
+        for path in self
+            .pending_navigation_selection
+            .iter_mut()
+            .chain(
+                self.pending_scan_restore
+                    .iter_mut()
+                    .filter_map(|(_, restore)| restore.selected_path.as_mut()),
+            )
+            .chain(self.pending_drop_select.iter_mut())
+            .chain(
+                self.pending_path_input_selection
+                    .iter_mut()
+                    .map(|(_, path)| path),
+            )
+        {
+            if crate::util::path_eq::paths_equivalent_for_selection(path, old_path) {
+                *path = new_path.to_path_buf();
+            }
+        }
+        for path in &mut self.model.previous_navigation_books {
+            if crate::util::path_eq::paths_equivalent_for_selection(path, old_path) {
+                *path = new_path.to_path_buf();
+            }
+        }
+
+        if self.model.favorites.rename_path(old_path, new_path) && !self.model.favorites.save() {
+            tracing::warn!(
+                old_path = %old_path.display(),
+                new_path = %new_path.display(),
+                "favorite rebuild migration save failed"
+            );
+            self.model.favorites = FavoriteStore::load();
+        }
+        self.model.publish_navigation_snapshot();
+        match crate::infra::kind_group_store::rename_override(
+            &old_path.to_string_lossy(),
+            &new_path.to_string_lossy(),
+        ) {
+            Ok(true) => self.model.rename_group_override(old_path, new_path),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    old_path = %old_path.display(),
+                    new_path = %new_path.display(),
+                    "kind-group rebuild migration failed"
+                );
+                let _ = self.model.refresh_groups();
+            }
+        }
+        self.model.session.selected_path = Some(new_path.to_string_lossy().into_owned());
+        self.model.session.save_library_fields();
     }
 
     pub(super) fn clear_deleted_thumbnail_state(&mut self, id: &BookId, cx: &mut Context<Self>) {
@@ -652,6 +790,177 @@ impl LibraryWindow {
             self.tree.reload_current(Some(&self.model.root));
         }
         remove_descendants
+    }
+
+    pub(super) fn begin_inline_rename_for_id(
+        &mut self,
+        id: &BookId,
+        visible_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_settings.library_view_mode != LibraryViewMode::Details
+            || self.has_modal_input_blocker()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(at) = self.visible_grid_index_for_id(id, visible_revision) else {
+            return;
+        };
+        let Some(LibraryEntry::Archive(book)) = self.model.visible_entry(at) else {
+            return;
+        };
+        let path = book.path.to_path_buf();
+        let book_id = book.id.clone();
+        let target_revision = SourceRevision::from_file_state(book.size, Some(book.modified));
+        let Ok((physical_identity, revision)) = rename_file_identity(&path) else {
+            self.status = "Rename target changed; select the file again".into();
+            cx.notify();
+            return;
+        };
+        if revision != target_revision {
+            self.status = "Rename target changed; select the file again".into();
+            cx.notify();
+            return;
+        }
+
+        self.scroll_visible_index_into_view(at, window);
+        self.cancel_inline_rename(window, cx, false);
+        let language = self.app_settings.ui_language;
+        let initial = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cursor_position = initial.chars().count() as u32;
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(language, TextKey::NewFileNameHint))
+                .default_value(initial)
+        });
+        input.update(cx, |input, cx| {
+            input.set_cursor_position(
+                gpui_kit::component::input::Position::new(0, cursor_position),
+                window,
+                cx,
+            );
+        });
+        let subscription = cx.subscribe_in(&input, window, Self::on_inline_rename_input);
+        self.inline_rename_generation = self.inline_rename_generation.wrapping_add(1);
+        self.inline_rename = Some(InlineRename {
+            target: RenameTarget {
+                path,
+                book_id,
+                revision,
+                physical_identity,
+                visible_revision: Some(visible_revision),
+            },
+            input: input.clone(),
+            _subscription: subscription,
+            generation: self.inline_rename_generation,
+            invalid: false,
+        });
+        cx.notify();
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    pub(super) fn inline_rename_is_current(&self) -> bool {
+        let Some(edit) = self.inline_rename.as_ref() else {
+            return true;
+        };
+        let target = &edit.target;
+        let Some(visible_revision) = target.visible_revision else {
+            return false;
+        };
+        self.app_settings.library_view_mode == LibraryViewMode::Details
+            && self.model.visible_revision() == visible_revision
+            && self
+                .model
+                .visible_index_for_selection(&target.book_id)
+                .and_then(|at| self.model.visible_entry(at))
+                .is_some_and(|entry| {
+                    matches!(entry, LibraryEntry::Archive(book)
+                        if book.id == target.book_id
+                            && book.path.as_ref() == target.path
+                            && SourceRevision::from_file_state(book.size, Some(book.modified))
+                                == target.revision)
+                })
+    }
+
+    pub(super) fn cancel_inline_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        return_focus: bool,
+    ) {
+        let Some(edit) = self.inline_rename.take() else {
+            return;
+        };
+        let restore_focus = return_focus && edit.input.read(cx).focus_handle(cx).is_focused(window);
+        if restore_focus {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_inline_rename_input(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .inline_rename
+            .as_ref()
+            .is_some_and(|edit| edit.input == *input)
+        {
+            return;
+        }
+        match event {
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } if input.read(cx).focus_handle(cx).is_focused(window)
+                && !edit_input_is_composing(input, window, cx) =>
+            {
+                self.commit_inline_rename(window, cx);
+            }
+            InputEvent::Change if self.inline_rename.as_ref().is_some_and(|edit| edit.invalid) => {
+                if let Some(edit) = self.inline_rename.as_mut() {
+                    edit.invalid = false;
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => self.cancel_inline_rename(window, cx, false),
+            _ => {}
+        }
+    }
+
+    fn commit_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_rename.take() else {
+            return;
+        };
+        let value = edit.input.read(cx).value();
+        match self.commit_archive_rename(&edit.target, &value, cx) {
+            RenameCommitOutcome::InvalidName => {
+                self.status = tr(self.app_settings.ui_language, TextKey::InvalidFileName).into();
+                self.inline_rename = Some(InlineRename {
+                    invalid: true,
+                    ..edit
+                });
+                cx.notify();
+            }
+            RenameCommitOutcome::TargetChanged | RenameCommitOutcome::Completed => {
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            RenameCommitOutcome::Failed => {
+                self.inline_rename = Some(edit);
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {

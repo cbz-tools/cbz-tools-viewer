@@ -15,6 +15,10 @@ impl LibraryWindow {
             cx.propagate();
             return;
         }
+        if self.inline_rename.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         let path_input_focused = self
             .directory_input
             .read(cx)
@@ -56,7 +60,29 @@ impl LibraryWindow {
                 cx.notify();
             }
             LibraryShortcutKind::Rename => {
-                if self.primary_is_archive() {
+                if self.app_settings.library_view_mode == LibraryViewMode::Details {
+                    let selected_id = match self.model.selected.len() {
+                        0 => self.model.primary.clone(),
+                        1 => self.model.selected.iter().next().cloned().filter(|id| {
+                            self.model.primary.as_ref().is_none_or(|primary| {
+                                primary == id
+                                    || self.model.visible_index_for_selection(primary).is_none()
+                            })
+                        }),
+                        _ => None,
+                    };
+                    let target = selected_id.and_then(|id| {
+                        let at = self.model.visible_index_for_selection(&id)?;
+                        match self.model.visible_entry(at)? {
+                            LibraryEntry::Archive(book) if book.id == id => Some(book.id.clone()),
+                            _ => None,
+                        }
+                    });
+                    if let Some(id) = target {
+                        let visible_revision = self.model.visible_revision();
+                        self.begin_inline_rename_for_id(&id, visible_revision, window, cx);
+                    }
+                } else if self.primary_is_archive() {
                     let visible_index = self
                         .model
                         .primary
@@ -120,6 +146,15 @@ impl LibraryWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details
+            && matches!(
+                direction,
+                GridSelectionDirection::Left | GridSelectionDirection::Right
+            )
+        {
+            return;
+        }
+
         let current = self
             .model
             .primary
@@ -129,48 +164,20 @@ impl LibraryWindow {
         if visible_count == 0 {
             return;
         }
-        let last = visible_count - 1;
-        let columns = self.columns.max(1);
-        let current_index = current.unwrap_or(0).min(last);
-        let row_start = current_index / columns * columns;
-        let row_end = row_start
-            .saturating_add(columns.saturating_sub(1))
-            .min(last);
-        let current_column = current_index % columns;
-        let final_row_start = last / columns * columns;
-        let next = match direction {
-            GridSelectionDirection::Up => current.map_or(0, |index| index.saturating_sub(columns)),
-            GridSelectionDirection::Down => current.map_or(columns.min(last), |index| {
-                index.saturating_add(columns).min(last)
-            }),
-            GridSelectionDirection::Left => current.map_or(0, |index| index.saturating_sub(1)),
-            GridSelectionDirection::Right => {
-                current.map_or(1.min(last), |index| index.saturating_add(1).min(last))
-            }
-            GridSelectionDirection::RowStart => row_start,
-            GridSelectionDirection::RowEnd => row_end,
-            GridSelectionDirection::ColumnStart => current_column,
-            GridSelectionDirection::ColumnEnd => {
-                final_row_start.saturating_add(current_column).min(last)
-            }
-            GridSelectionDirection::ListStart => 0,
-            GridSelectionDirection::ListEnd => last,
-            GridSelectionDirection::PageUp | GridSelectionDirection::PageDown => {
-                let row_height = library_grid_row_pitch(self.app_settings.thumb_h());
-                let visible_rows = library_grid_page_rows(
-                    self.grid_scroll.bounds().size.height / px(1.),
-                    row_height,
-                );
-                let step = columns.saturating_mul(visible_rows).max(1);
-                match direction {
-                    GridSelectionDirection::PageUp => current_index.saturating_sub(step),
-                    GridSelectionDirection::PageDown => {
-                        current_index.saturating_add(step).min(last)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-        };
+        let details_view = self.app_settings.library_view_mode == LibraryViewMode::Details;
+        let next = library_grid_selection_target(
+            if details_view { 1 } else { self.columns },
+            if details_view {
+                library_details_geometry(0.0).thumb_height
+            } else {
+                self.app_settings.thumb_h()
+            },
+            self.grid_scroll.bounds().size.height / px(1.),
+            direction,
+            current,
+            visible_count,
+        )
+        .expect("a non-empty grid has a selection target");
         self.select_at_and_reveal(next, extend, window, cx);
         cx.notify();
     }
@@ -187,6 +194,12 @@ impl LibraryWindow {
             return;
         }
         if self.has_modal_input_blocker() || window.has_active_dialog(cx) {
+            return;
+        }
+        if let Some(edit) = self.inline_rename.as_ref() {
+            if !edit.input.read(cx).focus_handle(cx).is_focused(window) {
+                self.cancel_inline_rename(window, cx, false);
+            }
             return;
         }
         let path_input_focused = self

@@ -155,6 +155,12 @@ kind、現在source、open generationが一致する応答だけを処理する�
 これらでは利用可能なprev / nextを`AdjacentBook`で返す。確認確定後の`DeleteOpenedBook`、
 削除後の移動先・SPAD候補の決定は別の要求経路であり、probeの応答には含めない。
 
+`BoundaryPreview`要求は、Library接続中の通常Viewerで、前ページへの移動が先頭ページで止まるか、
+次ページへの移動が最終ページで止まったときだけ送信する。端ページに到達しただけでは要求しない。
+ウィンドウ表示とフルスクリーンが対象で、スライドショー、単独起動、SnapshotOnly、IPC切断中は対象外。
+隣接本がなければカードを表示せず、カードの明示的な選択まで本を開かない。応答は表示用に限り、
+通常の隣接pathやSPAD targetを変更しない。
+
 ---
 
 ### 削除
@@ -184,7 +190,7 @@ ViewerDocument は設定・カタログの読み込み前に Windows の共有 r
 ### ページ範囲削除後の再構築
 
 ```text
-RebuildSelectedImagesAsCbzAndNext {
+RebuildSelectedImagesAsCbz {
     request_id: u64,
     book_id: BookId,
     path: PathBuf,
@@ -194,12 +200,18 @@ RebuildSelectedImagesAsCbzAndNext {
 }
 ```
 
-`RebuildSelectedImagesAsCbzAndNext` は対象の `book_id`、`path`、`owner_token`、開始期限 `expires_at_unix_ms`、除外する `delete_entries` を渡す。Library UI 側で要求元と対象を照合し、入力・出力双方を保護してから、指定 entry を除いた CBZ を作成する。開始期限は処理を始められるかを判定するために使う。
+`RebuildSelectedImagesAsCbz` は対象の `book_id`、`path`、`owner_token`、開始期限 `expires_at_unix_ms`、除外する `delete_entries` を渡す。Library UI 側で要求元と対象を照合し、入力・出力双方を保護してから、指定 entry を除いた CBZ を作成する。開始期限は処理を始められるかを判定するために使う。既存の CBZ 出力先がある場合は上書きせず拒否する。再構築では、transaction用一時ファイルへ元の更新時刻を設定してから置換する。RAR/CBRからCBZへの変換も同じ扱いとする。
 
 #### 旧設定の整理と書き戻し
 
-削除と再構築は、保護した対象パスと該当する配下から旧 Book Settings のキーを特定し、ファイル操作の結果に従って最新の保存内容へ cleanup をマージする。古い無関係な alias は探索対象外。ソースの世代と同一性を検証し、別の本や削除済みの本の設定を書き戻さない。
+本の削除では、保護した対象パスと該当する配下から旧 Book Settings のキーを特定し、ファイル操作の結果に従って最新の保存内容へ cleanup をマージする。古い無関係な alias は探索対象外。ソースの世代と同一性を検証し、別の本や削除済みの本の設定を書き戻さない。
 一括削除では保存済みキーを字句上のパスで一度索引化し、保護した削除対象と配下だけを確認する。
+
+#### 再構築後の状態
+
+再構築をcommitした後だけ、旧パスから出力パスへ本設定を移す。お気に入り、グループ、履歴、表示方向、画質、見開きなどは維持し、古い表紙選択と読書位置・読書状態は消去する。Libraryは既存行をその位置で置き換え、出力のサムネイルを再生成する。旧・新BookIdの画像、Thumbnail、Page Map artifact generationとcacheを無効化し、書き込みgateの下で遅れて完了した旧jobが再作成しないようにする。
+
+`ReadingSessionFinished` は `SourceIncarnation` と同じpath gateを検証して書き込む。再構築中は旧generationの書き込みを待たせ、置換後は元ファイル同一性が一致しないため、遅れた旧Viewerの保存が移行済み設定を上書きしない。元のsession ACKはrequest ID / open generationで照合し、commit後に退役したdocumentのACKは受理しない。
 
 ---
 
@@ -220,6 +232,13 @@ ReadingSessionFinished {
 Readerの表示・末尾到達・再開ページ・総ページ数をLibraryへ通知し、読書状態と再開位置の更新を依頼する。
 Library は source を持つ通知についてバックグラウンドでソースを検証して保存を試み、
 UI 側は設定を読み直して可視一覧を更新する。応答の `ReadingSessionFinishedAck` は永続化成功を保証しない。
+
+通常の単独ViewerはIPC通知を使わず、通常終了時に同じ表示済みセッションsnapshotを
+`SettingsStore::update_reading_session_on_disk`へ渡す。書き込みはバックグラウンドで行い、
+既存のBook Settingsロックと`SourceIncarnation`検証を使い、完了後にウィンドウを閉じる。
+画像が一度も表示されていないsessionは保存しない。SnapshotOnlyとLibrary IPC切断時の
+fallbackではこの書き込みを行わず、接続中のLibrary IPC経路は従来どおりである。
+resume設定は起動時の開始位置だけを制御し、表示中の進捗記録には影響しない。Page Mapには依存しない。
 
 ---
 
@@ -385,8 +404,8 @@ RebuildFinished {
 
 要求元や対象の初期照合で拒否した場合は `Error` を返す。`RebuildFinished` の `outcome` は以下の結果を持つ。
 
-- `OriginalIntact { message }` は操作の拒否、または元の対象が健在と確認された失敗。Viewer は開いている本を保持する。
-- `Committed { output, next, warning }` はディスク上の再構築が成立した結果。旧 ViewerDocument を退役させる。Library は旧設定の cleanup と再スキャンを行い、両方が成功した場合に利用可能な移動先を返し、設定が有効なら再構築先を別 Viewer で開く。新 Viewer の起動確認は子プロセスと pipe peer の確認であり、画像の表示完了は保証範囲外。commit 後の cleanup・scan・open の失敗は再構築前に戻ったことを意味しない。
+- `OriginalIntact { message }` は操作の拒否、または元の対象が健在と確認された失敗。Viewer は `SourceIncarnation` が同一なら現在の本を保持して続け、同一性を確認できなければ退役させる。
+- `Committed { output, reopen_allowed, warning }` はディスク上の再構築が成立した結果。旧 ViewerDocument を退役させ、成功時は同じ Viewer が次に残るページ（末尾削除なら最後のページ）から開き直す。Libraryの設定移行、再スキャン、source generationの処理が開き直し可能な場合に `reopen_allowed` を立てる。commit後のcleanup・scan・fresh FAST Page Map・openの失敗は再構築前に戻ったことを意味せず、Viewerは更新済みだが開き直せないことを表示する。隣接本への移動や別Viewerの起動は行わない。
 - `InspectDisk { message }` はディスク状態の確認が必要な結果。Viewer は再構築の再送を止める。応答の timeout・切断でも確定できない結果は再送せず、元のパスと出力を確認する。本削除の未確認結果も同一対象に対する再送を止める。遅れて届いた結果で打ち切った要求を完了させない。
 
 ---

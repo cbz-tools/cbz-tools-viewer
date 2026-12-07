@@ -88,11 +88,6 @@ fn viewer_rows(settings: &AppSettings, language: UiLanguage) -> Vec<SettingRow> 
             Setting::ResumePage,
         ),
         (
-            tr(language, TextKey::OpenRebuiltCbzInNewViewer),
-            bool_label(language, settings.open_rebuilt_cbz_in_new_viewer).into(),
-            Setting::OpenRebuilt,
-        ),
-        (
             tr(language, TextKey::ShowOperationHelp),
             bool_label(language, settings.viewer_show_operation_help).into(),
             Setting::OperationHelp,

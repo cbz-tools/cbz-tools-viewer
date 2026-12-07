@@ -1,5 +1,7 @@
 use super::*;
-use crate::gpui_port::components::{dialog_action_row, sized_dialog_button};
+use crate::gpui_port::components::{
+    centered_dialog_action_row, dialog_action_row, sized_dialog_button,
+};
 use gpui_kit::component::dialog::DialogEntrance;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +206,15 @@ impl LibraryWindow {
                     } else {
                         confirm.primary()
                     };
+                    let action_row = if matches!(
+                        presentation.kind,
+                        LibraryDialogKind::Delete | LibraryDialogKind::ResetBookSettings
+                    ) {
+                        centered_dialog_action_row([confirm_focus.clone(), cancel_focus.clone()])
+                    } else {
+                        dialog_action_row([confirm_focus.clone(), cancel_focus.clone()])
+                            .justify_end()
+                    };
                     shell
                         .title(presentation.title.clone())
                         .width(px(presentation.width))
@@ -270,9 +281,8 @@ impl LibraryWindow {
                                 ),
                         )
                         .footer(
-                            dialog_action_row([confirm_focus.clone(), cancel_focus.clone()])
+                            action_row
                                 .key_context(INFORMATION_DIALOG_BUTTONS)
-                                .justify_end()
                                 .child(confirm.label(presentation.action_label.clone()).on_click(
                                     move |_, window, cx| {
                                         cx.stop_propagation();

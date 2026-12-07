@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "cbz-viewer"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "cbz-viewer-launcher"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "sha2 0.11.1",
  "winresource",

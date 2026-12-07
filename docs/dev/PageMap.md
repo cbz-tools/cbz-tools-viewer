@@ -82,6 +82,8 @@ Page Mapの恒久失敗はArtifactKind::PageMapとして管理する。同じrev
 
 FolderBookの同期SLOWは読書開始前のbootstrapに限定する。読書開始後はPage Mapの有無を変更せず、Libraryでの後続生成結果を読書中のレイアウトへ反映しない。Page Mapがない場合は通常の物理ページ処理を利用する。SPADは隣接本の保存済みPage Mapを読み取り専用で参照し、新規生成しない。
 
+ページ削除後に同じViewerで再開するCBZは例外として、保存済みPage Mapを使わず新しいCBZからFASTを実行する。古いPage Mapやfailure cacheへのfallback、およびSLOW生成を行わない。新しいFAST Page Mapを確定できない場合、archiveのcommitは維持したままViewerを開き直せない結果として扱う。
+
 ## 保存と無効化
 
 Page MapはBookIdとSourceRevisionをキーとして`.pmap`に保存する。ファイル本のrevisionはサイズと更新時刻、FolderBookはサイズ0とディレクトリの更新時刻を使用する。Unknown revisionは永続化しない。
@@ -89,6 +91,8 @@ Page MapはBookIdとSourceRevisionをキーとして`.pmap`に保存する。フ
 バイナリ形式はschema REV 1とし、52 byteのヘッダーとページごとの16 byteレコードで構成する。読み取り時はmagic、schema、record size、page count、revision、flags、予約領域、全体長、形式ID、正の寸法を検証する。不一致・破損はcache missとして扱う。保存には一時ファイルを用いたatomic writeを使用する。
 
 source revisionの変化、削除、名前変更、cache clearに応じてartifactを無効化・削除・移動する。cache利用不能時も読書経路は維持する。SPADの読み取り専用lookupではcacheの修復や削除を行わない。
+
+アーカイブ再構築では、更新時刻とサイズが元本と一致しても同じrevisionとはみなさない。Libraryは旧・新BookIdのartifact generationを進め、共通書き込みgateの下で画像cache、Page Map、Thumbnail、失敗cacheを削除する。これにより、等しいpath・mtime・sizeでのcache key衝突と、無効化前に始まったjobによる古いartifactの再保存を防ぐ。
 
 ## 設計上の制約
 

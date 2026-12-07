@@ -6,11 +6,12 @@ impl LibraryWindow {
         result: &ReadyThumb,
         request_key: &ThumbTaskKey,
     ) -> bool {
-        let demand_is_current = self.grid_geometry.is_some_and(|geometry| {
-            self.visible_artifact_demand_key.is_some_and(|previous| {
-                previous.same_demand(self.visible_artifact_demand_key_for(geometry))
-            })
-        });
+        let demand_is_current = self
+            .current_visible_artifact_demand_key()
+            .is_some_and(|current| {
+                self.visible_artifact_demand_key
+                    .is_some_and(|previous| previous.same_demand(current))
+            });
         if self.visible_artifact_reconcile_scheduled || !demand_is_current {
             return true;
         }

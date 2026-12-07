@@ -31,8 +31,8 @@ use crate::{
     domain::{
         app_settings::{
             AppSettings, LibraryCardSelectionStyle, LibraryHudMode, LibraryHudStyle,
-            ReadingDirection, THUMB_DISPLAY_MAX, THUMB_DISPLAY_MIN, THUMB_DISPLAY_STEP, UiLanguage,
-            ViewerOpenMode, ViewerQuality,
+            LibraryViewMode, ReadingDirection, THUMB_DISPLAY_MAX, THUMB_DISPLAY_MIN,
+            THUMB_DISPLAY_STEP, UiLanguage, ViewerOpenMode, ViewerQuality,
         },
         archive::{BookId, LibraryEntry},
         archive_settings::{

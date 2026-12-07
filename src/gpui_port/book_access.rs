@@ -146,6 +146,10 @@ impl SourceIncarnation {
         &self.source.key
     }
 
+    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+        Source::read(path).is_ok_and(|current| current == self.source)
+    }
+
     pub(crate) fn with_write_access<T>(
         &self,
         path: &Path,

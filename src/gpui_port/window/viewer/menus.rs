@@ -224,6 +224,23 @@ pub(super) fn add_viewer_page_actions(
     }
     if can_delete_page_range {
         menu = menu.separator();
+        if range_start.is_none() && range_end.is_none() {
+            let page_label =
+                tr(language, TextKey::DeletePage).replacen("{}", &(page + 1).to_string(), 1);
+            let page_view = view.clone();
+            menu = menu.item(
+                PopupMenuItem::new(page_label)
+                    .on_click(move |_, window, cx| {
+                        let viewer = page_view.downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let _ = viewer.update(cx, |this, cx| {
+                                this.delete_page_at(page, window, cx);
+                            });
+                        });
+                    })
+                    .icon(Icon::empty()),
+            );
+        }
         match (range_start, range_end) {
             (None, None) => {
                 let range_view = view.clone();

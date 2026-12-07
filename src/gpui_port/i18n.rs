@@ -1,5 +1,6 @@
 use crate::domain::app_settings::UiLanguage;
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextKey {
@@ -66,11 +67,9 @@ pub enum TextKey {
     QualityAnimationNote,
     DefaultReadingDirection,
     Startup,
-    PageDeleteSection,
     HelpSection,
     ResumeFromLastReadingPosition,
     ShowOperationHelp,
-    OpenRebuiltCbzInNewViewer,
     Reading,
     Read,
     DefaultLabel,
@@ -180,8 +179,18 @@ pub enum TextKey {
     PreviousPage,
     SortByName,
     SortByModified,
+    SortByExtension,
     SortBySize,
     SortByPageCount,
+    DetailsColumnName,
+    DetailsColumnModified,
+    DetailsColumnType,
+    DetailsColumnSize,
+    DetailsColumnReadingState,
+    DetailsFolder,
+    CurrentLibraryViewHudOn,
+    CurrentLibraryViewHudOff,
+    CurrentLibraryViewDetails,
     Windowed,
     Fullscreen,
     WindowedModeTooltip,
@@ -280,6 +289,7 @@ pub enum TextKey {
     DeleteRangeStartHere,
     DeleteRangeEndHere,
     DeleteRangeClear,
+    DeletePage,
     DeleteRangeRebuild,
     DeleteRangeConfirmTitle,
     DeleteRangeConfirmQuestion,
@@ -303,6 +313,14 @@ pub fn format_history_date(language: UiLanguage, date: NaiveDate) -> String {
         UiLanguage::Japanese => {
             format!("{}年{:02}月{:02}日", date.year(), date.month(), date.day())
         }
+    }
+}
+
+pub fn format_library_modified_time(language: UiLanguage, modified: SystemTime) -> String {
+    let date_time = DateTime::<Local>::from(modified);
+    match language {
+        UiLanguage::English => date_time.format("%Y-%m-%d %H:%M").to_string(),
+        UiLanguage::Japanese => date_time.format("%Y/%m/%d %H:%M").to_string(),
     }
 }
 
@@ -376,8 +394,18 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::PreviousPage => "Previous page",
         TextKey::SortByName => "Name",
         TextKey::SortByModified => "Modified",
+        TextKey::SortByExtension => "Extension",
         TextKey::SortBySize => "Size",
         TextKey::SortByPageCount => "Pages",
+        TextKey::DetailsColumnName => "Name",
+        TextKey::DetailsColumnModified => "Date modified",
+        TextKey::DetailsColumnType => "Type",
+        TextKey::DetailsColumnSize => "Size",
+        TextKey::DetailsColumnReadingState => "Reading state",
+        TextKey::DetailsFolder => "Folder",
+        TextKey::CurrentLibraryViewHudOn => "Toggle library view (current: HUD on)",
+        TextKey::CurrentLibraryViewHudOff => "Toggle library view (current: HUD off)",
+        TextKey::CurrentLibraryViewDetails => "Toggle library view (current: Details)",
         TextKey::Windowed => "Windowed",
         TextKey::Fullscreen => "Fullscreen",
         TextKey::WindowedModeTooltip => "Open viewers in a window",
@@ -494,6 +522,7 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::DeleteRangeStartHere => "Start delete range here",
         TextKey::DeleteRangeEndHere => "Set delete range end here",
         TextKey::DeleteRangeClear => "Clear delete range",
+        TextKey::DeletePage => "Delete this page and rebuild archive (p.{})",
         TextKey::DeleteRangeRebuild => "Delete selected range and rebuild archive",
         TextKey::DeleteRangeConfirmTitle => "Delete pages",
         TextKey::DeleteRangeConfirmQuestion => {
@@ -502,9 +531,7 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::DeleteRangeReplaceNote => {
             "The original book will be replaced or removed. This operation cannot be undone."
         }
-        TextKey::DeleteRangeNextBookNote => {
-            "The current Viewer will move to the next book after success."
-        }
+        TextKey::DeleteRangeNextBookNote => "After rebuilding, continue in the same Viewer.",
         TextKey::DeleteRangeProcessing => "Rebuilding archive...",
         TextKey::DeleteRangeFailed => "Failed to rebuild archive.",
         TextKey::DeleteRangeAllPagesNotAllowed => {
@@ -565,11 +592,9 @@ fn english_text(key: TextKey) -> &'static str {
         TextKey::QualityAnimationNote => "Some image processing does not apply to animated images.",
         TextKey::DefaultReadingDirection => "Default reading direction",
         TextKey::Startup => "Startup",
-        TextKey::PageDeleteSection => "Page delete",
         TextKey::HelpSection => "Help",
         TextKey::ResumeFromLastReadingPosition => "Resume from last reading position",
         TextKey::ShowOperationHelp => "Show operation help",
-        TextKey::OpenRebuiltCbzInNewViewer => "Open rebuilt archive in a new Viewer",
         TextKey::Reading => "Reading",
         TextKey::Read => "Read",
         TextKey::DefaultLabel => "Default",
@@ -706,8 +731,18 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         TextKey::PreviousPage => Some("前のページ"),
         TextKey::SortByName => Some("名前順"),
         TextKey::SortByModified => Some("更新日"),
+        TextKey::SortByExtension => Some("拡張子"),
         TextKey::SortBySize => Some("サイズ"),
         TextKey::SortByPageCount => Some("ページ数"),
+        TextKey::DetailsColumnName => Some("名前"),
+        TextKey::DetailsColumnModified => Some("更新日時"),
+        TextKey::DetailsColumnType => Some("種類"),
+        TextKey::DetailsColumnSize => Some("サイズ"),
+        TextKey::DetailsColumnReadingState => Some("読書状態"),
+        TextKey::DetailsFolder => Some("フォルダー"),
+        TextKey::CurrentLibraryViewHudOn => Some("ライブラリ表示を切り替えます（現在: HUD ON）"),
+        TextKey::CurrentLibraryViewHudOff => Some("ライブラリ表示を切り替えます（現在: HUD OFF）"),
+        TextKey::CurrentLibraryViewDetails => Some("ライブラリ表示を切り替えます（現在: 詳細）"),
         TextKey::Windowed => Some("ウィンドウ表示"),
         TextKey::Fullscreen => Some("全画面表示"),
         TextKey::WindowedModeTooltip => Some("Viewerをウィンドウ表示で開く"),
@@ -828,6 +863,7 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         TextKey::DeleteRangeStartHere => Some("ここから削除範囲を開始"),
         TextKey::DeleteRangeEndHere => Some("ここまでを削除範囲にする"),
         TextKey::DeleteRangeClear => Some("削除範囲をクリア"),
+        TextKey::DeletePage => Some("このページを削除してアーカイブを再構築 (p.{})"),
         TextKey::DeleteRangeRebuild => Some("選択範囲を削除してアーカイブを再構築"),
         TextKey::DeleteRangeConfirmTitle => Some("ページ削除の確認"),
         TextKey::DeleteRangeConfirmQuestion => {
@@ -836,7 +872,7 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         TextKey::DeleteRangeReplaceNote => {
             Some("元の本は置換または削除されます。この操作は元に戻せません。")
         }
-        TextKey::DeleteRangeNextBookNote => Some("現在のViewerは成功後に次の本へ移動します。"),
+        TextKey::DeleteRangeNextBookNote => Some("再構築後は同じViewerで続けて読めます。"),
         TextKey::DeleteRangeProcessing => Some("アーカイブを再構築中..."),
         TextKey::DeleteRangeFailed => Some("アーカイブの再構築に失敗しました。"),
         TextKey::DeleteRangeAllPagesNotAllowed => {
@@ -899,11 +935,9 @@ fn japanese_text(key: TextKey) -> Option<&'static str> {
         }
         TextKey::DefaultReadingDirection => Some("既定のページ開き"),
         TextKey::Startup => Some("起動時"),
-        TextKey::PageDeleteSection => Some("ページ削除"),
         TextKey::HelpSection => Some("ヘルプ"),
         TextKey::ResumeFromLastReadingPosition => Some("前回の読書位置から再開"),
         TextKey::ShowOperationHelp => Some("操作ヘルプを表示"),
-        TextKey::OpenRebuiltCbzInNewViewer => Some("再構築後のアーカイブを別Viewerで開く"),
         TextKey::Reading => Some("読書中"),
         TextKey::Read => Some("既読"),
         TextKey::DefaultLabel => Some("標準"),

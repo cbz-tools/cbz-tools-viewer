@@ -1,5 +1,83 @@
 use super::*;
+use crate::domain::{app_settings::LibraryViewMode, sort::SortKey};
 use std::hash::{Hash, Hasher};
+
+const DETAILS_ICON_GUTTER: f32 = 24.0;
+const DETAILS_MODIFIED_WIDTH: f32 = 132.0;
+const DETAILS_TYPE_WIDTH: f32 = 80.0;
+const DETAILS_SIZE_WIDTH: f32 = 80.0;
+const DETAILS_READING_STATE_WIDTH: f32 = 104.0;
+
+struct DetailsItem {
+    id: BookId,
+    filename: gpui_kit::SharedString,
+    rename_input: Option<Entity<InputState>>,
+    rename_extension: Option<gpui_kit::SharedString>,
+    rename_invalid: bool,
+    modified: gpui_kit::SharedString,
+    type_label: gpui_kit::SharedString,
+    size_label: gpui_kit::SharedString,
+    reading_state_label: gpui_kit::SharedString,
+    icon: AssetIconName,
+    selected: bool,
+}
+
+fn details_type_label(entry: &LibraryEntry, language: UiLanguage) -> String {
+    if matches!(entry, LibraryEntry::Folder(_) | LibraryEntry::FolderBook(_)) {
+        return tr(language, TextKey::DetailsFolder).to_owned();
+    }
+    entry
+        .path()
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+fn format_details_size(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn details_text_cell(
+    width: f32,
+    text: gpui_kit::SharedString,
+    right_aligned: bool,
+    selected: bool,
+    cx: &App,
+) -> Div {
+    let text = div()
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .when(right_aligned, |text| text.text_right())
+        .child(text);
+    div()
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .px(px(8.))
+        .text_size(px(12.))
+        .when(!selected, |cell| {
+            cell.text_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::MutedForeground,
+            ))
+        })
+        .child(text)
+}
 
 pub(super) struct LibraryGridItem {
     title: gpui_kit::SharedString,
@@ -32,6 +110,9 @@ pub(super) struct LibraryGridInput {
     preview_image_visible: bool,
     drag_allowed: bool,
     selected_archives: Option<Arc<Vec<PathBuf>>>,
+    view_mode: LibraryViewMode,
+    sort_key: SortKey,
+    sort_order: crate::domain::sort::SortOrder,
     hud_enabled: bool,
     hud_font_size: f32,
     selection_style: LibraryCardSelectionStyle,
@@ -62,6 +143,7 @@ pub(super) enum LibraryGridEvent {
         x: f32,
         y: f32,
     },
+    Sort(SortKey),
 }
 
 pub(super) struct LibraryGrid {
@@ -88,7 +170,10 @@ impl LibraryGrid {
             preview_image_visible: false,
             drag_allowed: false,
             selected_archives: None,
-            hud_enabled: settings.library_hud_mode == LibraryHudMode::On,
+            view_mode: settings.library_view_mode,
+            sort_key: SortKey::default(),
+            sort_order: crate::domain::sort::SortOrder::default(),
+            hud_enabled: settings.library_view_mode.hud_enabled(),
             hud_font_size: settings.library_hud_font_size(),
             selection_style: settings.library_card_selection_style,
             hud_style: settings.library_hud_style,
@@ -634,6 +719,14 @@ impl LibraryGrid {
     }
 
     fn grid(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.input.view_mode == LibraryViewMode::Details {
+            self.details(cx)
+        } else {
+            self.cards(cx)
+        }
+    }
+
+    fn cards(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(geometry) = self.input.geometry else {
             return div().flex_1().min_h(px(0.)).into_any_element();
         };
@@ -749,6 +842,533 @@ impl LibraryGrid {
             .inset_0(),
         );
         content.into_any_element()
+    }
+
+    fn details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.input.rows;
+        let Some(row_sizes) = self.input.row_sizes.as_ref() else {
+            return div().flex_1().min_h(px(0.)).into_any_element();
+        };
+        let row_sizes = Rc::clone(row_sizes);
+        let mut list = v_virtual_list(
+            cx.entity(),
+            "library-details",
+            row_sizes,
+            move |this, range, _window, cx| {
+                range
+                    .map(|row| {
+                        let row_height = if row.saturating_add(1) < rows {
+                            LIBRARY_DETAILS_ROW_HEIGHT
+                        } else {
+                            LIBRARY_DETAILS_ROW_HEIGHT - LIBRARY_GRID_ROW_SPACING
+                        };
+                        div()
+                            .w_full()
+                            .h(px(row_height))
+                            .child(this.details_row(row, cx))
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .with_scroll_handle(&self.scroll);
+        list.style().overflow.y = Some(gpui_kit::Overflow::Scroll);
+        list.style().restrict_scroll_to_axis = Some(true);
+        let list = list.track_scroll(&self.scroll).flex_1();
+        let mut content = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .child(div().flex_1().min_h(px(0.)).min_w(px(0.)).child(list));
+        if self.input.scrollbar_visible {
+            content = content.child(
+                div()
+                    .relative()
+                    .w(px(LIBRARY_GRID_SCROLLBAR_WIDTH))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(
+                        Scrollbar::vertical(&self.scroll)
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout()
+                            .styles(|styles| {
+                                styles
+                                    .track(|style| style.width(px(14.)))
+                                    .thumb(|style| {
+                                        style.width(px(10.)).inset(px(2.)).min_length(px(12.))
+                                    })
+                                    .thumb_hover(|style| {
+                                        style.width(px(10.)).inset(px(2.)).min_length(px(12.))
+                                    })
+                            }),
+                    ),
+            );
+        }
+        let library = self.library.clone();
+        let scroll = self.scroll.clone();
+        let move_library = library.clone();
+        let bubble_library = library.clone();
+        let scroll_library = library.clone();
+        content = content.child(
+            gpui_kit::canvas(
+                |_, _, _| {},
+                move |_bounds, _, window, cx| {
+                    let _ = library.update(cx, |this, cx| {
+                        let height = scroll.base_handle().bounds().size.height / px(1.);
+                        if height.is_finite()
+                            && this
+                                .grid_viewport_height
+                                .is_none_or(|previous| (previous - height).abs() > 0.5)
+                        {
+                            this.grid_viewport_height = Some(height);
+                            cx.notify();
+                        }
+                        if this
+                            .current_visible_artifact_demand_key()
+                            .is_some_and(|key| this.visible_artifact_demand_key != Some(key))
+                        {
+                            this.schedule_visible_artifact_reconcile(cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if phase.capture() {
+                            let _ = scroll_library.update(cx, |this, cx| {
+                                if this.settings_panel.is_none() {
+                                    this.library_wheel(event, window, cx);
+                                }
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, cx| {
+                        if phase.bubble() {
+                            let _ = move_library.update(cx, |this, cx| {
+                                this.schedule_visible_artifact_reconcile(cx);
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
+                        if phase.bubble() {
+                            let _ = bubble_library.update(cx, |this, cx| {
+                                if this.inline_rename.is_some() {
+                                    this.cancel_inline_rename(window, cx, true);
+                                }
+                                this.schedule_visible_artifact_reconcile(cx);
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        let header = self.details_header(cx);
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn details_header(&self, cx: &mut Context<Self>) -> Div {
+        let mut header = div()
+            .w_full()
+            .h(px(34.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Border,
+            ))
+            .bg(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Surface,
+            ))
+            .child(self.details_header_cell(
+                "details-sort-name",
+                tr(self.input.language, TextKey::DetailsColumnName),
+                SortKey::NameNatural,
+                None,
+                true,
+                cx,
+            ))
+            .child(self.details_header_cell(
+                "details-sort-modified",
+                tr(self.input.language, TextKey::DetailsColumnModified),
+                SortKey::Modified,
+                Some(DETAILS_MODIFIED_WIDTH),
+                false,
+                cx,
+            ))
+            .child(self.details_header_cell(
+                "details-sort-type",
+                tr(self.input.language, TextKey::DetailsColumnType),
+                SortKey::Extension,
+                Some(DETAILS_TYPE_WIDTH),
+                false,
+                cx,
+            ))
+            .child(self.details_header_cell(
+                "details-sort-size",
+                tr(self.input.language, TextKey::DetailsColumnSize),
+                SortKey::Size,
+                Some(DETAILS_SIZE_WIDTH),
+                false,
+                cx,
+            ))
+            .child(
+                div()
+                    .w(px(DETAILS_READING_STATE_WIDTH))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .text_color(crate::gpui_port::theme::color(
+                        cx,
+                        crate::gpui_port::theme::UiColor::Foreground,
+                    ))
+                    .child(tr(self.input.language, TextKey::DetailsColumnReadingState)),
+            );
+        if self.input.scrollbar_visible {
+            header = header.child(
+                div()
+                    .w(px(LIBRARY_GRID_SCROLLBAR_WIDTH))
+                    .h_full()
+                    .flex_shrink_0(),
+            );
+        }
+        header
+    }
+
+    fn details_header_cell(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        key: SortKey,
+        fixed_width: Option<f32>,
+        icon_gutter: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.input.sort_key == key;
+        let arrow = if active {
+            match self.input.sort_order {
+                crate::domain::sort::SortOrder::Asc => " ↑",
+                crate::domain::sort::SortOrder::Desc => " ↓",
+            }
+        } else {
+            ""
+        };
+        let next_sort = match (active, self.input.sort_order) {
+            (true, crate::domain::sort::SortOrder::Asc)
+            | (false, crate::domain::sort::SortOrder::Desc) => TextKey::SortDescending,
+            _ => TextKey::SortAscending,
+        };
+        let tip_label = if key == SortKey::Extension {
+            tr(self.input.language, TextKey::SortByExtension)
+        } else {
+            label
+        };
+        let sort_tip = format!("{tip_label}: {}", tr(self.input.language, next_sort));
+        let hover_color =
+            crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Foreground)
+                .alpha(0.09);
+        let mut cell = div()
+            .id(id)
+            .relative()
+            .h_full()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .text_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Foreground,
+            ))
+            .cursor_default()
+            .hover(move |style| style.bg(hover_color))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(sort_tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() || !event.standard_click() {
+                    return;
+                }
+                this.emit(LibraryGridEvent::Sort(key.clone()), cx);
+            }));
+        if let Some(width) = fixed_width {
+            cell = cell.w(px(width)).flex_shrink_0();
+        } else {
+            cell = cell.flex_1().min_w(px(0.));
+        }
+        if icon_gutter {
+            cell = cell.child(div().w(px(DETAILS_ICON_GUTTER)).flex_shrink_0());
+        }
+        cell.child(format!("{label}{arrow}")).child(
+            div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(
+                crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Border),
+            ),
+        )
+    }
+
+    fn details_row(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        let visible_revision = self.input.visible_revision;
+        let selection_revision = self.input.selection_revision;
+        let Some(item) = self.library.upgrade().and_then(|library| {
+            library.read_with(cx, |this, _| {
+                if this.model.visible_revision() != visible_revision
+                    || this.model.selection_revision() != selection_revision
+                {
+                    return None;
+                }
+                let entry = this.model.visible_entry(at)?;
+                let id = LibraryModel::selection_id(entry)?;
+                let selected =
+                    this.model.selected.contains(&id) || this.model.primary.as_ref() == Some(&id);
+                let icon = match entry {
+                    LibraryEntry::Folder(_) | LibraryEntry::FolderBook(_) => AssetIconName::Folder,
+                    LibraryEntry::VideoFile(_) => AssetIconName::Video,
+                    LibraryEntry::ImageFile(_) | LibraryEntry::Archive(_) => {
+                        AssetIconName::BookOpen
+                    }
+                };
+                let filename = entry
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.title().to_owned());
+                let type_label = details_type_label(entry, this.app_settings.ui_language);
+                let size_label =
+                    if matches!(entry, LibraryEntry::Folder(_) | LibraryEntry::FolderBook(_)) {
+                        "—".to_owned()
+                    } else {
+                        format_details_size(entry.size())
+                    };
+                let reading_state_label =
+                    if matches!(entry, LibraryEntry::Folder(_) | LibraryEntry::VideoFile(_)) {
+                        "—".to_owned()
+                    } else {
+                        card_reading_label(
+                            &this
+                                .model
+                                .book_settings
+                                .get(book_settings_path_ref(entry.path())),
+                            this.app_settings.ui_language,
+                        )
+                        .unwrap_or_else(|| {
+                            tr(this.app_settings.ui_language, TextKey::Unread).to_owned()
+                        })
+                    };
+                let inline_rename = this.inline_rename.as_ref().filter(|edit| {
+                    edit.target.book_id == id
+                        && edit.target.visible_revision == Some(visible_revision)
+                        && edit.target.path == entry.path()
+                        && matches!(entry, LibraryEntry::Archive(_))
+                });
+                let rename_input = inline_rename.map(|edit| edit.input.clone());
+                let rename_invalid = inline_rename.is_some_and(|edit| edit.invalid);
+                let rename_extension =
+                    inline_rename
+                        .and_then(|_| entry.path().extension())
+                        .map(|extension| {
+                            gpui_kit::SharedString::from(format!(
+                                ".{}",
+                                extension.to_string_lossy()
+                            ))
+                        });
+                Some(DetailsItem {
+                    id,
+                    filename: gpui_kit::SharedString::from(filename),
+                    rename_input,
+                    rename_extension,
+                    rename_invalid,
+                    modified: gpui_kit::SharedString::from(
+                        crate::gpui_port::i18n::format_library_modified_time(
+                            this.app_settings.ui_language,
+                            entry.modified(),
+                        ),
+                    ),
+                    type_label: gpui_kit::SharedString::from(type_label),
+                    size_label: gpui_kit::SharedString::from(size_label),
+                    reading_state_label: gpui_kit::SharedString::from(reading_state_label),
+                    icon,
+                    selected,
+                })
+            })
+        }) else {
+            return div()
+                .w_full()
+                .h(px(LIBRARY_DETAILS_ROW_HEIGHT))
+                .into_any_element();
+        };
+
+        let icon = crate::gpui_port::components::icon(
+            item.icon,
+            17.,
+            crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::MutedForeground),
+        );
+        let icon_box = div()
+            .w(px(DETAILS_ICON_GUTTER - 8.))
+            .h(px(DETAILS_ICON_GUTTER - 8.))
+            .flex_shrink_0()
+            .rounded(px(3.))
+            .bg(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Border,
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon);
+        let mut name_cell = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .gap(px(8.))
+            .child(icon_box);
+        if let Some(input) = item.rename_input.as_ref() {
+            let editor = div()
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(26.))
+                .when(item.rename_invalid, |editor| {
+                    editor.border_1().border_color(rgb(0xd32f2f))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(Input::new(input).w_full().h(px(26.)));
+            name_cell = name_cell.child(editor);
+            if let Some(extension) = item.rename_extension.as_ref() {
+                name_cell = name_cell.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .child(extension.clone()),
+                );
+            }
+        } else {
+            name_cell = name_cell.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(item.filename.clone()),
+            );
+        }
+        let is_renaming = item.rename_input.is_some();
+        let row = div()
+            .id(("details-entry", at))
+            .relative()
+            .w_full()
+            .h(px(LIBRARY_DETAILS_ROW_HEIGHT - LIBRARY_GRID_ROW_SPACING))
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Border,
+            ))
+            .text_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Foreground,
+            ))
+            .cursor_default()
+            .when(item.selected, |row| {
+                row.bg(crate::gpui_port::theme::color(
+                    cx,
+                    crate::gpui_port::theme::UiColor::Selected,
+                ))
+                .text_color(crate::gpui_port::theme::selected_foreground(cx))
+            })
+            .on_click(cx.listener({
+                let id = item.id.clone();
+                move |this, event: &ClickEvent, _, cx| {
+                    if is_renaming || event.is_keyboard() || !event.standard_click() {
+                        return;
+                    }
+                    if event.click_count() >= 2 {
+                        this.emit(
+                            LibraryGridEvent::Open {
+                                id: id.clone(),
+                                visible_revision,
+                            },
+                            cx,
+                        );
+                    } else {
+                        let extend = matches!(event, ClickEvent::Mouse(mouse) if mouse.down.modifiers.shift);
+                        let toggle = matches!(event, ClickEvent::Mouse(mouse) if mouse.down.modifiers.control || mouse.down.modifiers.platform);
+                        this.emit(
+                            LibraryGridEvent::Select {
+                                id: id.clone(),
+                                visible_revision,
+                                extend,
+                                toggle,
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }))
+            .child(name_cell)
+            .child(details_text_cell(
+                DETAILS_MODIFIED_WIDTH,
+                item.modified.clone(),
+                false,
+                item.selected,
+                cx,
+            ))
+            .child(details_text_cell(
+                DETAILS_TYPE_WIDTH,
+                item.type_label.clone(),
+                false,
+                item.selected,
+                cx,
+            ))
+            .child(details_text_cell(
+                DETAILS_SIZE_WIDTH,
+                item.size_label.clone(),
+                true,
+                item.selected,
+                cx,
+            ))
+            .child(details_text_cell(
+                DETAILS_READING_STATE_WIDTH,
+                item.reading_state_label.clone(),
+                false,
+                item.selected,
+                cx,
+            ));
+
+        let library = self.library.clone();
+        let id = item.id.clone();
+        let row = row.context_menu(move |menu, window, cx| {
+            let Some(library_entity) = library.upgrade() else {
+                return menu;
+            };
+            let args = library_entity.read_with(cx, |this, _| {
+                this.card_context_menu_args(id.clone(), visible_revision, library_entity.clone())
+            });
+            if let Some(args) = args {
+                add_library_card_context_menu(menu, args, window, cx)
+            } else {
+                menu
+            }
+        });
+        row.into_any_element()
     }
 }
 
@@ -1007,7 +1627,10 @@ impl LibraryWindow {
                 .is_some_and(|(id, _)| self.preview.target.as_ref() == Some(id)),
             drag_allowed,
             selected_archives,
-            hud_enabled: self.app_settings.library_hud_mode == LibraryHudMode::On,
+            view_mode: self.app_settings.library_view_mode,
+            sort_key: self.model.sort_key.clone(),
+            sort_order: self.model.sort_order,
+            hud_enabled: self.app_settings.library_view_mode.hud_enabled(),
             hud_font_size: self.app_settings.library_hud_font_size(),
             selection_style: self.app_settings.library_card_selection_style,
             hud_style: self.app_settings.library_hud_style,
@@ -1042,7 +1665,11 @@ impl LibraryWindow {
             .as_ref()
             .map(|(_, image)| image.id)
             .hash(&mut hasher);
-        self.app_settings.library_hud_mode.hash(&mut hasher);
+        self.app_settings.library_view_mode.hash(&mut hasher);
+        if let Some(edit) = self.inline_rename.as_ref() {
+            edit.generation.hash(&mut hasher);
+            edit.invalid.hash(&mut hasher);
+        }
         self.app_settings
             .library_hud_font_size()
             .to_bits()

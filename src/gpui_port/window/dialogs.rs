@@ -18,8 +18,9 @@ pub(super) fn information_dialog_close(
 ) -> impl IntoElement {
     div()
         .key_context(INFORMATION_DIALOG_BUTTONS)
+        .w_full()
         .flex()
-        .justify_end()
+        .justify_center()
         .child(
             crate::gpui_port::components::sized_dialog_button(Button::new("close"), 132.)
                 .primary()
@@ -57,7 +58,6 @@ pub(super) fn property_rows(rows: &[PropertyRow], language: UiLanguage) -> Div {
             .child(
                 div().flex_1().min_w_0().child(
                     div()
-                        .max_w(px(244.))
                         .whitespace_normal()
                         .line_clamp(row.height_lines)
                         .text_ellipsis()
@@ -193,42 +193,21 @@ impl RenameWindow {
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
-        let stem = value.trim();
-        if !crate::infra::fs::valid_rename_stem(&self.target_path, stem) {
-            self.show_invalid_stem(window, cx);
-            return;
-        }
         let Some(parent) = self.parent.upgrade() else {
             return;
         };
+        let target = RenameTarget {
+            path: self.target_path.clone(),
+            book_id: self.target_book_id.clone(),
+            revision: self.target_revision.clone(),
+            physical_identity: self.physical_target,
+            visible_revision: None,
+        };
         let close = parent.update(cx, |parent, cx| {
-            let source_is_current = matches!(
-                parent.model.entry_for_selection(&self.target_book_id),
-                Some(LibraryEntry::Archive(book))
-                    if book.id == self.target_book_id
-                        && book.path.as_ref() == self.target_path
-                        && SourceRevision::from_file_state(book.size, Some(book.modified))
-                            == self.target_revision
-            );
-            if !source_is_current
-                || !rename_file_identity(&self.target_path).is_ok_and(|(identity, revision)| {
-                    identity == self.physical_target && revision == self.target_revision
-                })
-            {
-                parent.status = "Rename target changed; select the file again".into();
-                cx.notify();
-                return true;
-            }
-            match crate::infra::fs::rename_path_with_stem(&self.target_path, stem) {
-                Ok(Some(new_path)) => parent.after_rename(&self.target_path, &new_path, cx),
-                Ok(None) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return false,
-                Err(error) => {
-                    parent.status = format!("Rename failed: {error:#}");
-                    cx.notify();
-                }
-            }
-            true
+            !matches!(
+                parent.commit_archive_rename(&target, &value, cx),
+                RenameCommitOutcome::InvalidName
+            )
         });
         if close {
             window.close_dialog(cx);

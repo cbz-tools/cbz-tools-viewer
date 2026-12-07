@@ -485,6 +485,40 @@ impl SettingsStore {
         write_book_state(&file_path, data);
     }
 
+    pub(crate) fn replace_path_after_archive_edit(
+        &mut self,
+        old_path: &Path,
+        new_path: &Path,
+    ) -> anyhow::Result<()> {
+        let old_key = actual_book_settings_path(old_path).to_owned();
+        let new_key = actual_book_settings_path(new_path).to_owned();
+        let _lock = crate::infra::config_io::lock_for_update(&self.file_path)?;
+        let mut data = read_book_state_for_update(&self.file_path)?;
+        let mut settings = data
+            .remove(&old_key)
+            .or_else(|| self.data.get(&old_key).cloned())
+            .unwrap_or_default();
+        for (path, _, field) in &self.pending {
+            if path == &old_key {
+                field.apply(&mut settings);
+            }
+        }
+        settings.cover_setting = CoverSetting::default();
+        settings.reading_state = ReadingState::Unread;
+        settings.resume_page = None;
+        settings.reading_page_count = None;
+        data.remove(&new_key);
+        data.insert(new_key.clone(), settings);
+
+        let written = write_book_state(&self.file_path, data.clone());
+        self.data = sanitize_book_settings(data);
+        self.pending
+            .retain(|(path, _, _)| path != &old_key && path != &new_key);
+        self.file_revision = settings_file_revision(&self.file_path);
+        anyhow::ensure!(written, "Could not write the book settings file");
+        Ok(())
+    }
+
     pub fn update_reading_session_on_disk(
         path: &Path,
         source: &SourceIncarnation,

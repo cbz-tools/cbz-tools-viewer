@@ -211,6 +211,10 @@ impl LibraryWindow {
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            self.stop_preview(cx);
+            return;
+        }
         if self.preview.window_suspended {
             return;
         }
@@ -248,6 +252,10 @@ impl LibraryWindow {
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            self.stop_preview(cx);
+            return;
+        }
         let Some(at) = self.preview_cell_at_pointer(x, y) else {
             self.stop_preview(cx);
             return;
@@ -266,6 +274,10 @@ impl LibraryWindow {
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            self.stop_preview(cx);
+            return;
+        }
         if self.preview.window_suspended {
             return;
         }

@@ -6,6 +6,7 @@ pub(super) struct VisibleArtifactDemandKey {
     pub(super) viewport_height: u32,
     pub(super) visible_revision: u64,
     pub(super) cache_revision: u64,
+    pub(super) view_mode: LibraryViewMode,
     pub(super) thumb_width: u32,
     pub(super) thumb_height: u32,
     pub(super) columns: usize,
@@ -19,6 +20,7 @@ impl VisibleArtifactDemandKey {
             && self.viewport_width == other.viewport_width
             && self.viewport_height == other.viewport_height
             && self.visible_revision == other.visible_revision
+            && self.view_mode == other.view_mode
             && self.thumb_width == other.thumb_width
             && self.thumb_height == other.thumb_height
             && self.columns == other.columns
@@ -54,6 +56,32 @@ pub(super) const THUMBNAIL_DROP_RETRY_DELAYS: [Duration; 4] = [
 pub(super) const VIEWER_WHEEL_LINE_SCROLL_SPEED: f32 = 40.0;
 pub(super) const LIBRARY_KEY_CONTEXT: &str = "Library";
 pub(super) const LIBRARY_GRID_KEY_CONTEXT: &str = "LibraryGrid";
+pub(super) const LIBRARY_INLINE_RENAME_KEY_CONTEXT: &str = "LibraryInlineRename";
+pub(super) const LIBRARY_GRID_INLINE_RENAME_KEY_CONTEXT: &str = "LibraryGridInlineRename";
+
+pub(super) struct RenameTarget {
+    pub(super) path: PathBuf,
+    pub(super) book_id: BookId,
+    pub(super) revision: SourceRevision,
+    pub(super) physical_identity: LibraryPathIdentity,
+    /// Inline rename is valid only while the Details visible order is unchanged.
+    pub(super) visible_revision: Option<u64>,
+}
+
+pub(super) struct InlineRename {
+    pub(super) target: RenameTarget,
+    pub(super) input: Entity<InputState>,
+    pub(super) _subscription: Subscription,
+    pub(super) generation: u64,
+    pub(super) invalid: bool,
+}
+
+pub(super) enum RenameCommitOutcome {
+    InvalidName,
+    TargetChanged,
+    Completed,
+    Failed,
+}
 
 pub(super) struct LibraryNotification;
 

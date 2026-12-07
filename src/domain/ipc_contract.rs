@@ -59,7 +59,7 @@ pub enum ViewerToLibrary {
         owner_token: [u8; 16],
         next_book: bool,
     },
-    RebuildSelectedImagesAsCbzAndNext {
+    RebuildSelectedImagesAsCbz {
         request_id: u64,
         book_id: BookId,
         path: PathBuf,
@@ -188,7 +188,7 @@ pub enum RebuildOutcome {
     },
     Committed {
         output: PathBuf,
-        next: Option<AdjacentBook>,
+        reopen_allowed: bool,
         warning: Option<String>,
     },
     InspectDisk {

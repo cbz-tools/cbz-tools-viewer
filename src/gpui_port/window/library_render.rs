@@ -83,6 +83,16 @@ impl Render for LibraryWindow {
         let render_labels = presentation.labels.clone();
         let visible = render_labels.visible;
         let language = render_labels.language;
+        let library_key_context = if self.inline_rename.is_some() {
+            LIBRARY_INLINE_RENAME_KEY_CONTEXT
+        } else {
+            LIBRARY_KEY_CONTEXT
+        };
+        let library_grid_key_context = if self.inline_rename.is_some() {
+            LIBRARY_GRID_INLINE_RENAME_KEY_CONTEXT
+        } else {
+            LIBRARY_GRID_KEY_CONTEXT
+        };
         let body = self.render_library_body(window, pane_layout, visible, language, cx);
         let settings_panel = self.settings_panel.clone();
         let divider_reset_tracker = if window.has_active_dialog(cx) {
@@ -112,12 +122,39 @@ impl Render for LibraryWindow {
                 cx,
                 crate::gpui_port::theme::UiColor::Foreground,
             ))
-            .key_context(LIBRARY_KEY_CONTEXT)
+            .key_context(library_key_context)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_inline_rename(window, cx, false);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel_inline_rename(window, cx, false);
+                }),
+            )
             .on_action(cx.listener(|this, shortcut: &LibraryShortcut, window, cx| {
                 this.dispatch_shortcut(shortcut, window, cx);
             }))
             .on_action(
                 cx.listener(|_, _: &gpui_kit::base::actions::Cancel, _, cx| cx.stop_propagation()),
+            )
+            .capture_action(
+                cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
+                    // Test composition before the input action can unmark it.
+                    let Some(input) = this.inline_rename.as_ref().map(|edit| edit.input.clone())
+                    else {
+                        return;
+                    };
+                    if input.read(cx).focus_handle(cx).is_focused(window)
+                        && !edit_input_is_composing(&input, window, cx)
+                    {
+                        this.cancel_inline_rename(window, cx, true);
+                        cx.stop_propagation();
+                    }
+                }),
             )
             .capture_key_up(cx.listener(|this, _: &gpui_kit::KeyUpEvent, window, cx| {
                 // The Kit dialog is a sibling of this Library surface.
@@ -148,7 +185,7 @@ impl Render for LibraryWindow {
                     .min_h(px(0.))
                     .flex()
                     .track_focus(&self.focus)
-                    .key_context(LIBRARY_GRID_KEY_CONTEXT)
+                    .key_context(library_grid_key_context)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -202,6 +239,9 @@ impl LibraryWindow {
                 panel.apply_external_settings(settings, window, cx)
             });
             self.install_app_settings(settings, cx);
+        }
+        if self.inline_rename.is_some() && !self.inline_rename_is_current() {
+            self.cancel_inline_rename(window, cx, true);
         }
 
         let mut resized_preview_pointer = None;
@@ -291,19 +331,28 @@ impl LibraryWindow {
 
         let labels = self.prepare_presentation_labels();
         let visible_items = self.model.visible_count();
-        let (grid_rows, grid_row_sizes) = self.grid_geometry.map_or((0, None), |geometry| {
-            let rows = geometry.row_count(visible_items);
+        let (grid_rows, grid_row_sizes) = if self.app_settings.library_view_mode
+            == LibraryViewMode::Details
+        {
+            let rows = visible_items;
             let key = (
                 self.model.visible_revision(),
                 rows,
-                geometry.thumb_height.to_bits(),
+                LIBRARY_DETAILS_ROW_HEIGHT.to_bits(),
             );
             let row_sizes = match self.grid_row_sizes.as_ref() {
                 Some((cached_key, sizes)) if *cached_key == key => Rc::clone(sizes),
                 _ => {
                     let sizes = Rc::new(
                         (0..rows)
-                            .map(|row| size(px(1.), px(geometry.row_element_height(row, rows))))
+                            .map(|row| {
+                                let height = if row.saturating_add(1) < rows {
+                                    LIBRARY_DETAILS_ROW_HEIGHT
+                                } else {
+                                    LIBRARY_DETAILS_ROW_HEIGHT - LIBRARY_GRID_ROW_SPACING
+                                };
+                                size(px(1.), px(height))
+                            })
                             .collect(),
                     );
                     self.grid_row_sizes = Some((key, Rc::clone(&sizes)));
@@ -311,7 +360,29 @@ impl LibraryWindow {
                 }
             };
             (rows, Some(row_sizes))
-        });
+        } else {
+            self.grid_geometry.map_or((0, None), |geometry| {
+                let rows = geometry.row_count(visible_items);
+                let key = (
+                    self.model.visible_revision(),
+                    rows,
+                    geometry.thumb_height.to_bits(),
+                );
+                let row_sizes = match self.grid_row_sizes.as_ref() {
+                    Some((cached_key, sizes)) if *cached_key == key => Rc::clone(sizes),
+                    _ => {
+                        let sizes = Rc::new(
+                            (0..rows)
+                                .map(|row| size(px(1.), px(geometry.row_element_height(row, rows))))
+                                .collect(),
+                        );
+                        self.grid_row_sizes = Some((key, Rc::clone(&sizes)));
+                        sizes
+                    }
+                };
+                (rows, Some(row_sizes))
+            })
+        };
         self.presentation_snapshot = Some(LibraryPresentationSnapshot {
             pane_layout,
             labels,
@@ -442,35 +513,25 @@ impl LibraryWindow {
         } else {
             (viewport_width - 16.).max(0.)
         };
-        let thumb_w = self.app_settings.clamped_display_w() as f32;
         let item_count = self.model.visible_count();
-        let no_scrollbar_columns = library_grid_column_count(available_width, thumb_w);
-        let no_scrollbar_geometry = LibraryGridGeometry::new(
+        let grid_layout = LibraryGridLayout::new(
             available_width,
-            no_scrollbar_columns,
+            self.app_settings.clamped_display_w() as f32,
             self.app_settings.thumb_w(),
             self.app_settings.thumb_h(),
+            item_count,
+            self.grid_viewport_height,
         );
-        // Match egui ScrollArea's conditional rail: first determine overflow
-        // from the current content and measured viewport, then lay out columns
-        // at the resulting width. Never feed the previous VirtualList max_offset
-        // back into the width calculation.
-        self.grid_scrollbar_visible = self.grid_viewport_height.is_some_and(|viewport_height| {
-            no_scrollbar_geometry.content_height(item_count) > viewport_height
-        });
-        let scrollbar_width = if self.grid_scrollbar_visible {
-            LIBRARY_GRID_SCROLLBAR_WIDTH
-        } else {
-            0.0
-        };
-        self.grid_available_width = (available_width - scrollbar_width).max(0.0);
-        self.columns = library_grid_column_count(self.grid_available_width, thumb_w);
-        self.grid_geometry = Some(LibraryGridGeometry::new(
-            self.grid_available_width,
-            self.columns,
-            self.app_settings.thumb_w(),
-            self.app_settings.thumb_h(),
-        ));
+        self.grid_scrollbar_visible =
+            if self.app_settings.library_view_mode == LibraryViewMode::Details {
+                self.grid_viewport_height.is_some_and(|height| {
+                    library_details_geometry(available_width).content_height(item_count) > height
+                })
+            } else {
+                grid_layout.scrollbar_visible
+            };
+        self.columns = grid_layout.geometry.columns;
+        self.grid_geometry = Some(grid_layout.geometry);
         self.schedule_visible_artifact_reconcile(cx);
         if let Some((x, y)) = resized_preview_pointer {
             self.refresh_hover_preview_after_scan(x, y, cx);
@@ -513,6 +574,7 @@ impl LibraryWindow {
         let sort_label = match &self.model.sort_key {
             crate::domain::sort::SortKey::NameNatural => tr(language, TextKey::SortByName),
             crate::domain::sort::SortKey::Modified => tr(language, TextKey::SortByModified),
+            crate::domain::sort::SortKey::Extension => tr(language, TextKey::SortByExtension),
             crate::domain::sort::SortKey::Size => tr(language, TextKey::SortBySize),
             crate::domain::sort::SortKey::PageCount => tr(language, TextKey::SortByPageCount),
         };

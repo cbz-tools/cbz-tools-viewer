@@ -4,8 +4,8 @@ use crate::domain::app_settings::{
     AppSettings, EXTERNAL_TOOLS_MAX, ExternalTool, ExternalToolShortcut,
     LIBRARY_HUD_FONT_LEVEL_MAX, LIBRARY_HUD_FONT_LEVEL_MIN, LIBRARY_WHEEL_SPEED_MAX,
     LIBRARY_WHEEL_SPEED_MIN, LibraryCardSelectionStyle, LibraryHudMode, LibraryHudStyle,
-    ReadingDirection, SUPPORTED_THEME_NAMES, UiLanguage, ViewerOpenMode, ViewerQuality,
-    WEB_SEARCHES_MAX, WebSearchBrowser, WebSearchOpenMode,
+    LibraryViewMode, ReadingDirection, SUPPORTED_THEME_NAMES, UiLanguage, ViewerOpenMode,
+    ViewerQuality, WEB_SEARCHES_MAX, WebSearchBrowser, WebSearchOpenMode,
 };
 use crate::domain::performance::{
     PERFORMANCE_CACHE_MIN_MIB, SPAD_RAM_RATIO_MAX_PERCENT, SPAD_RAM_RATIO_MIN_PERCENT,
@@ -27,6 +27,7 @@ const APP_SETTINGS_FIELDS: &[&str] = &[
     "viewer_open_mode",
     "reading_direction",
     "library_hud_mode",
+    "library_view_mode",
     "library_hud_style",
     "library_card_selection_style",
     "library_wheel_speed",
@@ -316,6 +317,35 @@ pub(super) mod library_hud_mode_serde {
         D: Deserializer<'de>,
     {
         Value::deserialize(deserializer).map(Into::into)
+    }
+}
+
+#[allow(dead_code)]
+pub(super) mod library_view_mode_serde {
+    use super::LibraryViewMode;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &LibraryViewMode, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match value {
+            LibraryViewMode::CardsHudOn => "cards_hud_on",
+            LibraryViewMode::CardsHudOff => "cards_hud_off",
+            LibraryViewMode::Details => "details",
+        })
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<LibraryViewMode, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "cards_hud_on" => Ok(LibraryViewMode::CardsHudOn),
+            "cards_hud_off" => Ok(LibraryViewMode::CardsHudOff),
+            "details" => Ok(LibraryViewMode::Details),
+            _ => Err(serde::de::Error::custom("invalid library_view_mode")),
+        }
     }
 }
 
@@ -660,6 +690,13 @@ fn load_app_settings_from_value(
     if let Some(value) = obj.get("library_hud_mode").and_then(parse_library_hud_mode) {
         settings.library_hud_mode = value;
     }
+    settings.library_view_mode = obj
+        .get("library_view_mode")
+        .and_then(parse_library_view_mode)
+        .unwrap_or(match settings.library_hud_mode {
+            LibraryHudMode::On => LibraryViewMode::CardsHudOn,
+            LibraryHudMode::Off => LibraryViewMode::CardsHudOff,
+        });
     if let Some(value) = obj
         .get("library_hud_style")
         .and_then(parse_library_hud_style)
@@ -695,12 +732,6 @@ fn load_app_settings_from_value(
         .and_then(serde_json::Value::as_bool)
     {
         settings.viewer_show_operation_help = value;
-    }
-    if let Some(value) = obj
-        .get("open_rebuilt_cbz_in_new_viewer")
-        .and_then(serde_json::Value::as_bool)
-    {
-        settings.open_rebuilt_cbz_in_new_viewer = value;
     }
     if let Some(value) = obj.get("external_tools").and_then(parse_external_tools) {
         settings.external_tools = value;
@@ -759,6 +790,7 @@ fn settings_field_is_valid(key: &str, value: &serde_json::Value) -> bool {
         "viewer_open_mode" => parse_viewer_open_mode(value).is_some(),
         "reading_direction" => parse_reading_direction(value).is_some(),
         "library_hud_mode" => parse_library_hud_mode(value).is_some(),
+        "library_view_mode" => parse_library_view_mode(value).is_some(),
         "library_hud_style" => parse_library_hud_style(value).is_some(),
         "library_card_selection_style" => parse_library_card_selection_style(value).is_some(),
         "external_tools" => value.as_array().is_some_and(|items| {
@@ -931,6 +963,15 @@ fn parse_library_hud_mode(value: &serde_json::Value) -> Option<LibraryHudMode> {
     match value.as_str()? {
         "off" => Some(LibraryHudMode::Off),
         "on" => Some(LibraryHudMode::On),
+        _ => None,
+    }
+}
+
+fn parse_library_view_mode(value: &serde_json::Value) -> Option<LibraryViewMode> {
+    match value.as_str()? {
+        "cards_hud_on" => Some(LibraryViewMode::CardsHudOn),
+        "cards_hud_off" => Some(LibraryViewMode::CardsHudOff),
+        "details" => Some(LibraryViewMode::Details),
         _ => None,
     }
 }

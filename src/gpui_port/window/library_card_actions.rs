@@ -17,6 +17,7 @@ impl LibraryWindow {
         let Some(entry) = self.model.visible_entry(at).cloned() else {
             return;
         };
+        self.cancel_inline_rename(window, cx, false);
         let path = entry.path().to_path_buf();
         match action {
             CardAction::Open => self.start_book(entry, cx),
@@ -28,7 +29,13 @@ impl LibraryWindow {
             CardAction::Favorite => self.favorite(&entry, cx),
             CardAction::SetGroup => self.open_group_dialog(at, window, cx),
             CardAction::Properties => self.open_properties(&entry, window, cx),
-            CardAction::Rename => self.open_rename(at, window, cx),
+            CardAction::Rename => {
+                if self.app_settings.library_view_mode == LibraryViewMode::Details {
+                    self.begin_inline_rename_for_id(id, visible_revision, window, cx);
+                } else {
+                    self.open_rename(at, window, cx);
+                }
+            }
             CardAction::Copy => {
                 let indices = self.model.context_target_indices(at);
                 let paths = self.archive_paths_at_visible_indices(&indices);

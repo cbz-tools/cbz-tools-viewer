@@ -304,12 +304,6 @@ impl LibraryTree {
                     }
                 })),
         );
-        if active {
-            label_region =
-                label_region.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(
-                    crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Accent),
-                ));
-        }
         if registered {
             let marker_path = path.clone();
             label_region = label_region.child(
@@ -447,9 +441,6 @@ impl LibraryTree {
                     crate::gpui_port::theme::UiColor::Selected,
                 ))
                 .text_color(crate::gpui_port::theme::selected_foreground(cx))
-                .child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(
-                    crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Accent),
-                ))
                 .child(
                     div()
                         .absolute()

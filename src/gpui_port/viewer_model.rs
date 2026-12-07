@@ -47,7 +47,7 @@ use crate::{
         cache::viewer_bgra::{BgraCacheKey, BgraContentIdentity, BgraPageCache},
         image::decode::FrameData,
         page_map::viewer_bootstrap::{
-            ViewerPageMapMode, bootstrap_viewer_page_map,
+            ViewerPageMapMode, bootstrap_viewer_page_map, bootstrap_viewer_page_map_fresh_cbz,
             try_load_existing_viewer_page_map_for_spad,
         },
         worker::viewer_loader::{
@@ -659,6 +659,7 @@ pub(super) struct ViewerDocumentOpenOptions {
     pub(super) resume_enabled: bool,
     pub(super) requested_start_page: Option<u32>,
     pub(super) map_make_skip: bool,
+    pub(super) fresh_cbz_page_map: bool,
     pub(super) snapshot_only: bool,
     pub(super) prepare_spad_storage: bool,
 }
@@ -1199,6 +1200,7 @@ impl ViewerDocument {
             resume_enabled,
             requested_start_page,
             map_make_skip,
+            fresh_cbz_page_map,
             snapshot_only,
             prepare_spad_storage,
         } = options;
@@ -1213,6 +1215,20 @@ impl ViewerDocument {
         // Exact same BookPageMap revision/cache and same 1.1 portrait rule.
         let page_map = if snapshot_only {
             None
+        } else if fresh_cbz_page_map {
+            anyhow::ensure!(
+                open_book.source().matches_path(&path),
+                "archive identity changed before Page Map rebuild"
+            );
+            let page_map = match bootstrap_viewer_page_map_fresh_cbz(&book_meta_from_path(&path)) {
+                ViewerPageMapMode::Mapped(map) => Some(map),
+                ViewerPageMapMode::Unavailable => None,
+            };
+            anyhow::ensure!(
+                page_map.is_some() && open_book.source().matches_path(&path),
+                "a fresh FAST Page Map could not be created for the edited archive"
+            );
+            page_map
         } else {
             match bootstrap_viewer_page_map(&book_meta_from_path(&path), map_make_skip) {
                 ViewerPageMapMode::Mapped(map) => Some(map),
@@ -1545,20 +1561,12 @@ impl ViewerDocument {
         self.display_pages_for(self.current)
     }
 
-    pub(super) fn boundary_preview_enabled(
-        &self,
-        allow_book_navigation: bool,
-        is_fullscreen: bool,
-    ) -> bool {
-        allow_book_navigation && !is_fullscreen && !self.slideshow_active()
+    pub(super) fn boundary_preview_enabled(&self, allow_book_navigation: bool) -> bool {
+        allow_book_navigation && !self.slideshow_active()
     }
 
-    pub(super) fn boundary_preview_visible(
-        &self,
-        allow_book_navigation: bool,
-        is_fullscreen: bool,
-    ) -> bool {
-        self.boundary_preview_enabled(allow_book_navigation, is_fullscreen)
+    pub(super) fn boundary_preview_visible(&self, allow_book_navigation: bool) -> bool {
+        self.boundary_preview_enabled(allow_book_navigation)
             && self.boundary_preview_ready_view().is_some()
     }
 

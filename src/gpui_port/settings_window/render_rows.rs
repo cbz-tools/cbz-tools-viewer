@@ -38,7 +38,6 @@ impl SettingsWindow {
                 (SettingsTab::Viewer, Setting::ViewerQuality) => Some(TextKey::Display),
                 (SettingsTab::Viewer, Setting::ReadingDirection) => Some(TextKey::ReadingSection),
                 (SettingsTab::Viewer, Setting::ResumePage) => Some(TextKey::Startup),
-                (SettingsTab::Viewer, Setting::OpenRebuilt) => Some(TextKey::PageDeleteSection),
                 (SettingsTab::Viewer, Setting::OperationHelp) => Some(TextKey::HelpSection),
                 (SettingsTab::Performance, Setting::WorkerCount) => Some(TextKey::Processing),
                 (SettingsTab::Performance, Setting::L1Cache | Setting::L2Cache) => {

@@ -4,6 +4,7 @@ pub enum SortKey {
     #[default]
     NameNatural,
     Modified,
+    Extension,
     Size,
     PageCount,
 }

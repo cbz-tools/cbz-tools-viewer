@@ -2,6 +2,18 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.4] - 2026-12-07
+
+### Added
+
+- Added right-click single-page deletion while continuing to read the same book.
+- Added adjacent-book previews in fullscreen.
+- Added a Details list view to the Library.
+
+### Fixed
+
+- Fixed saving reading positions in standalone mode.
+
 ## [0.6.3] - 2026-12-05
 
 ### Changed

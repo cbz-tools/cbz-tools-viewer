@@ -94,6 +94,36 @@ pub enum LibraryHudMode {
     On,
 }
 
+/// ライブラリのカード／詳細表示を表す保存済みビュー設定。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LibraryViewMode {
+    CardsHudOn,
+    CardsHudOff,
+    Details,
+}
+
+impl LibraryViewMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::CardsHudOn => Self::CardsHudOff,
+            Self::CardsHudOff => Self::Details,
+            Self::Details => Self::CardsHudOn,
+        }
+    }
+
+    pub fn hud_enabled(self) -> bool {
+        self == Self::CardsHudOn
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CardsHudOn => "HUD: ON",
+            Self::CardsHudOff => "HUD: OFF",
+            Self::Details => "Details",
+        }
+    }
+}
+
 /// ライブラリカード HUD の配色プリセット。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LibraryHudStyle {
@@ -248,6 +278,7 @@ impl LibraryHudMode {
 
 pub const VIEWER_QUALITY_DEFAULT: ViewerQuality = ViewerQuality::Balanced;
 pub const LIBRARY_HUD_MODE_DEFAULT: LibraryHudMode = LibraryHudMode::On;
+pub const LIBRARY_VIEW_MODE_DEFAULT: LibraryViewMode = LibraryViewMode::CardsHudOn;
 pub const LIBRARY_HUD_STYLE_DEFAULT: LibraryHudStyle = LibraryHudStyle::Default;
 pub const LIBRARY_CARD_SELECTION_STYLE_DEFAULT: LibraryCardSelectionStyle =
     LibraryCardSelectionStyle::Default;
@@ -264,7 +295,6 @@ pub const LIBRARY_HUD_FONT_LEVEL_MAX: u16 = 9;
 /// 標準は 5 段目。現在の HUD フォントサイズを標準とする。
 pub const LIBRARY_HUD_FONT_LEVEL_DEFAULT: u16 = 5;
 pub const FOLDER_BOOK_OPEN_AS_VIEWER_DEFAULT: bool = true;
-pub const OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT: bool = false;
 pub const DEFAULT_THEME_NAME: &str = "Default Light";
 
 pub const SUPPORTED_THEME_NAMES: &[&str] = &[
@@ -342,6 +372,12 @@ pub struct AppSettings {
         with = "crate::domain::app_settings_codec::library_hud_mode_serde"
     )]
     pub library_hud_mode: LibraryHudMode,
+    /// ライブラリの3段表示モード。旧設定では library_hud_mode から復元する。
+    #[serde(
+        default = "default_library_view_mode",
+        with = "crate::domain::app_settings_codec::library_view_mode_serde"
+    )]
+    pub library_view_mode: LibraryViewMode,
     /// ライブラリカード HUD の配色プリセット
     #[serde(
         default = "default_library_hud_style",
@@ -375,9 +411,6 @@ pub struct AppSettings {
     /// Viewerの操作ヘルプを表示する
     #[serde(default = "default_viewer_show_operation_help")]
     pub viewer_show_operation_help: bool,
-    /// 再構築後に新しい CBZ を別 Viewer で開く
-    #[serde(default = "default_open_rebuilt_cbz_in_new_viewer")]
-    pub open_rebuilt_cbz_in_new_viewer: bool,
     /// 外部ツール設定（最大3件）
     #[serde(default = "default_external_tools")]
     pub external_tools: Vec<ExternalTool>,
@@ -438,6 +471,10 @@ fn default_library_hud_mode() -> LibraryHudMode {
     LIBRARY_HUD_MODE_DEFAULT
 }
 #[allow(dead_code)]
+fn default_library_view_mode() -> LibraryViewMode {
+    LIBRARY_VIEW_MODE_DEFAULT
+}
+#[allow(dead_code)]
 fn default_library_hud_style() -> LibraryHudStyle {
     LIBRARY_HUD_STYLE_DEFAULT
 }
@@ -464,10 +501,6 @@ fn default_resume_from_last_reading_position() -> bool {
 fn default_viewer_show_operation_help() -> bool {
     true
 }
-#[allow(dead_code)]
-fn default_open_rebuilt_cbz_in_new_viewer() -> bool {
-    OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT
-}
 fn default_external_tools() -> Vec<ExternalTool> {
     Vec::new()
 }
@@ -490,6 +523,7 @@ impl Default for AppSettings {
             viewer_open_mode: VIEWER_OPEN_MODE_DEFAULT,
             reading_direction: READING_DIRECTION_DEFAULT,
             library_hud_mode: LIBRARY_HUD_MODE_DEFAULT,
+            library_view_mode: LIBRARY_VIEW_MODE_DEFAULT,
             library_hud_style: LIBRARY_HUD_STYLE_DEFAULT,
             library_card_selection_style: LIBRARY_CARD_SELECTION_STYLE_DEFAULT,
             library_wheel_speed: LIBRARY_WHEEL_SPEED_DEFAULT,
@@ -497,7 +531,6 @@ impl Default for AppSettings {
             folder_book_open_as_viewer: FOLDER_BOOK_OPEN_AS_VIEWER_DEFAULT,
             resume_from_last_reading_position: false,
             viewer_show_operation_help: true,
-            open_rebuilt_cbz_in_new_viewer: OPEN_REBUILT_CBZ_IN_NEW_VIEWER_DEFAULT,
             external_tools: default_external_tools(),
             web_search_browser: WebSearchBrowser::default(),
             web_search_open_mode: WebSearchOpenMode::default(),

@@ -1333,6 +1333,7 @@ impl ViewerWindow {
         rebuilt_output: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let fresh_cbz_page_map = rebuilt_output.is_some();
         self.reload_app_settings_if_changed();
         let settings = self.app_settings.clone();
         let resources = self.resources.clone();
@@ -1484,6 +1485,7 @@ impl ViewerWindow {
                                 resume_enabled: settings.resume_from_last_reading_position,
                                 requested_start_page: start_page,
                                 map_make_skip,
+                                fresh_cbz_page_map,
                                 snapshot_only,
                                 prepare_spad_storage,
                             },
@@ -3305,12 +3307,77 @@ impl ViewerWindow {
             return !self.pending_requests.contains_key(&request_id);
         }
         if !self.has_library_capabilities() {
+            if self.standalone
+                && !self.snapshot_only
+                && self.begin_standalone_reading_session_close_wait(cx)
+            {
+                return false;
+            }
             return true;
         }
-        if !self.begin_reading_session_close_wait(cx) {
-            return true;
+        !self.begin_reading_session_close_wait(cx)
+    }
+
+    fn begin_standalone_reading_session_close_wait(&mut self, cx: &mut Context<Self>) -> bool {
+        let session = self.document.as_mut().and_then(|document| {
+            document.take_reading_session_snapshot().map(|snapshot| {
+                (
+                    document.path.clone(),
+                    document.open_book.source().clone(),
+                    snapshot,
+                )
+            })
+        });
+        let Some((book_path, source, snapshot)) = session else {
+            return false;
+        };
+
+        if !snapshot.displayed_any_page {
+            if let Some(document) = self.document.as_mut() {
+                document.complete_reading_session_notification();
+            }
+            return false;
         }
-        false
+
+        let request_id = self.next_request_id();
+        self.pending_requests.insert(
+            request_id,
+            PendingViewerRequest::ReadingSession {
+                generation: self.open_generation,
+            },
+        );
+        self.close_after_reading_session = Some(request_id);
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            cx.background_spawn(async move {
+                SettingsStore::update_reading_session_on_disk(
+                    &book_path,
+                    &source,
+                    snapshot.displayed_any_page,
+                    snapshot.reached_end,
+                    snapshot.resume_page,
+                    snapshot.page_count,
+                );
+            })
+            .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.close_after_reading_session != Some(request_id) {
+                    return;
+                }
+                this.pending_requests.remove(&request_id);
+                if let Some(document) = this.document.as_mut() {
+                    document.complete_reading_session_notification();
+                }
+                let window_handle = this.window_handle;
+                let _ = cx.update_window(window_handle, |_, window, app| {
+                    crate::platform::close_window(window, app)
+                });
+            });
+        })
+        .detach();
+        true
     }
 
     fn begin_reading_session_close_wait(&mut self, cx: &mut Context<Self>) -> bool {
@@ -3338,7 +3405,8 @@ impl ViewerWindow {
     }
 
     fn enter_boundary_preview(&mut self, cx: &mut Context<Self>) {
-        if self.current_fullscreen || self.slideshow_active() {
+        if !self.has_library_capabilities() || self.slideshow_active() {
+            self.clear_boundary_preview();
             cx.notify();
             return;
         }
@@ -3928,9 +3996,10 @@ impl ViewerWindow {
             return false;
         }
         let allow_book_navigation = self.has_library_capabilities();
-        let boundary_preview_enabled = self.document.as_ref().is_some_and(|document| {
-            document.boundary_preview_enabled(allow_book_navigation, self.current_fullscreen)
-        });
+        let boundary_preview_enabled = self
+            .document
+            .as_ref()
+            .is_some_and(|document| document.boundary_preview_enabled(allow_book_navigation));
         self.stop_slideshow();
         self.wheel_accum = 0.0;
         let moved = self.navigate_document(forward, now, boundary_preview_enabled, false, cx);
@@ -4088,7 +4157,7 @@ impl ViewerWindow {
                         next_book: *next_book,
                     },
                 )),
-                ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext { request_id, .. } => Some((
+                ViewerToLibrary::RebuildSelectedImagesAsCbz { request_id, .. } => Some((
                     *request_id,
                     PendingViewerRequest::RebuildPages {
                         source: self.source.clone(),
@@ -4293,10 +4362,14 @@ impl ViewerWindow {
         let previous_generation = self.open_generation;
         let next_generation = previous_generation.wrapping_add(1);
         for request in self.pending_requests.values_mut() {
-            if let PendingViewerRequest::Favorite { generation, .. } = request
-                && *generation == previous_generation
-            {
-                *generation = next_generation;
+            match request {
+                PendingViewerRequest::Favorite { generation, .. }
+                | PendingViewerRequest::ReadingSession { generation }
+                    if *generation == previous_generation =>
+                {
+                    *generation = next_generation;
+                }
+                _ => {}
             }
         }
         self.cancel_requests_for_generation(previous_generation);
@@ -5057,13 +5130,62 @@ impl ViewerWindow {
             && ViewerDocument::source_revision(&dialog.path) == dialog.revision
     }
 
-    fn mark_delete_start(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.document.as_ref() {
-            let page = doc
-                .visible_pages()
-                .into_iter()
-                .min()
-                .unwrap_or(doc.visible_current());
+    fn range_mark_page_at_cursor(&self, window: &Window, cx: &Context<Self>) -> Option<u32> {
+        let document = self.document.as_ref()?;
+        let visible_pages = document.visible_pages();
+        if visible_pages.len() <= 1 {
+            return Some(
+                visible_pages
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| document.visible_current()),
+            );
+        }
+
+        let pointer = window.mouse_position();
+        let pointer_x = pointer.x / px(1.);
+        let pointer_y = pointer.y / px(1.);
+        let fullscreen = window.is_fullscreen();
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width / px(1.);
+        let viewport_height = viewport.height / px(1.);
+        let toolbar_height = crate::gpui_port::components::TOOLBAR_HEIGHT;
+        let reading_area = if fullscreen {
+            (0., 0., viewport_width, viewport_height)
+        } else {
+            // Match the windowed page inset and the toolbar/progress rows around it.
+            (
+                8.,
+                toolbar_height,
+                (viewport_width - 16.).max(0.),
+                (viewport_height - toolbar_height - VIEWER_WINDOW_PROGRESS_HEIGHT).max(0.),
+            )
+        };
+        let pointer_over_fullscreen_controls = if fullscreen {
+            let (_, _, viewport_height, overlay_visible) = self.presentation_window_state(window);
+            let top_overlay_height =
+                (VIEWER_FULLSCREEN_TOP_MARGIN + toolbar_height).min(viewport_height);
+            let bottom_overlay_height = VIEWER_FULLSCREEN_PROGRESS_HEIGHT.min(viewport_height);
+            overlay_visible
+                && (pointer_y <= top_overlay_height
+                    || pointer_y >= viewport_height - bottom_overlay_height)
+        } else {
+            false
+        };
+        let hovered_page = (!pointer_over_fullscreen_controls)
+            .then(|| {
+                self.canvas
+                    .read(cx)
+                    .page_on_reading_area_side(pointer_x, pointer_y, reading_area)
+            })
+            .flatten()
+            .filter(|page| visible_pages.contains(page));
+
+        hovered_page.or_else(|| visible_pages.iter().copied().min())
+    }
+
+    fn mark_delete_start(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.range_mark_page_at_cursor(window, cx) {
             self.mark_delete_start_at(page, cx);
         }
     }
@@ -5083,13 +5205,8 @@ impl ViewerWindow {
         }
     }
 
-    fn mark_delete_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(doc) = self.document.as_ref() {
-            let page = doc
-                .visible_pages()
-                .into_iter()
-                .max()
-                .unwrap_or(doc.visible_current());
+    fn mark_delete_end(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.range_mark_page_at_cursor(window, cx) {
             self.mark_delete_end_at(page, cx);
         }
     }
@@ -5130,14 +5247,41 @@ impl ViewerWindow {
             self.show_error_feedback(message, cx);
             return;
         }
-        let (Some(start), Some(end), Some(doc)) =
+        let (Some(start), Some(end), Some(_doc)) =
             (self.delete_start, self.delete_end, self.document.as_ref())
         else {
             self.show_error_feedback("Mark the beginning and end of the page range first", cx);
             return;
         };
-        let low = start.min(end);
-        let high = start.max(end);
+        self.open_page_delete_dialog(start.min(end), start.max(end), window, cx);
+    }
+
+    fn delete_page_at(&mut self, page: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slideshow_active() || self.delete_dialog.is_some() || self.delete_probe_pending() {
+            return;
+        }
+        if !self.can_delete_page_range() {
+            let message = if self.has_library_capabilities() {
+                "Page deletion supports CBZ/ZIP/RAR/CBR only"
+            } else {
+                "Page deletion requires a connected Library"
+            };
+            self.show_error_feedback(message, cx);
+            return;
+        }
+        self.open_page_delete_dialog(page, page, window, cx);
+    }
+
+    fn open_page_delete_dialog(
+        &mut self,
+        low: u32,
+        high: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
         let path = doc.path.clone();
         let revision = doc.opened_source_revision.clone();
         let selected_count = (high - low + 1) as usize;
@@ -5166,6 +5310,8 @@ impl ViewerWindow {
         } else {
             None
         };
+        let remaining_pages = total_pages.saturating_sub(selected_count);
+        let reopen_page = low.min(remaining_pages.saturating_sub(1) as u32);
         let dialog = ViewerDeleteDialog {
             id: self.next_request_id(),
             revision,
@@ -5175,6 +5321,7 @@ impl ViewerWindow {
             kind: ViewerDeleteKind::Range {
                 low,
                 high,
+                reopen_page,
                 entries: delete_entries,
                 all_pages_selected: all_pages_error,
                 error,
@@ -5220,8 +5367,9 @@ impl ViewerWindow {
         let book_id = BookId::from_path(&path);
         let delete_entries = entries.clone();
         self.advance_open_generation_preserving_favorite();
+        self.cancel_obsolete_image_generation_requests();
         let request_id = self.next_request_id();
-        if !self.send_ipc(ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext {
+        if !self.send_ipc(ViewerToLibrary::RebuildSelectedImagesAsCbz {
             request_id,
             book_id,
             path,
@@ -5229,7 +5377,7 @@ impl ViewerWindow {
             expires_at_unix_ms: crate::domain::ipc_contract::unix_time_ms().saturating_add(30_000),
             delete_entries,
         }) {
-            self.fail_page_range_delete(
+            self.resume_page_range_delete_after_failure(
                 tr(self.app_settings.ui_language, TextKey::DeleteRangeFailed).to_owned(),
                 cx,
             );
@@ -5274,6 +5422,25 @@ impl ViewerWindow {
             *error = Some(message);
             cx.notify();
         }
+    }
+
+    fn resume_page_range_delete_after_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        let source_is_unchanged = self.document.as_ref().is_some_and(|doc| {
+            doc.path == self.source && doc.open_book.source().matches_path(&doc.path)
+        });
+        if !source_is_unchanged {
+            self.freeze_page_range_rebuild(
+                format!(
+                    "{message}\nThe archive identity changed. Reopen it from Library before continuing."
+                ),
+                cx,
+            );
+            return;
+        }
+        self.fail_page_range_delete(message, cx);
+        self.cancel_obsolete_image_generation_requests();
+        self.enqueue_document_visible_and_neighbors(cx);
+        cx.notify();
     }
 
     fn freeze_page_range_rebuild(&mut self, message: String, cx: &mut Context<Self>) {
@@ -5556,9 +5723,9 @@ impl ViewerWindow {
                 if self.delete_start.is_none() || self.delete_end.is_some() {
                     self.delete_start = None;
                     self.delete_end = None;
-                    self.mark_delete_start(cx);
+                    self.mark_delete_start(window, cx);
                 } else {
-                    self.mark_delete_end(cx);
+                    self.mark_delete_end(window, cx);
                 }
             }
             ViewerShortcutKind::DeletePageOrBook if self.has_library_capabilities() => {

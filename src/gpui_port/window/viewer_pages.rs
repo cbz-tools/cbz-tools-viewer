@@ -247,9 +247,11 @@ impl ViewerWindow {
         height: u32,
     ) -> Option<BoundaryPreviewSnapshot> {
         let allow_book_navigation = self.has_library_capabilities();
-        if !self.document.as_ref().is_some_and(|document| {
-            document.boundary_preview_visible(allow_book_navigation, self.current_fullscreen)
-        }) {
+        if !self
+            .document
+            .as_ref()
+            .is_some_and(|document| document.boundary_preview_visible(allow_book_navigation))
+        {
             return None;
         }
         let (direction, request_id, path) = self.document.as_ref().and_then(|document| {

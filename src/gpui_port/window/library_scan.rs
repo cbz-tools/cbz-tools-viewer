@@ -599,7 +599,25 @@ impl LibraryWindow {
         cx.notify();
     }
 
-    pub(super) fn install_app_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+    pub(super) fn install_app_settings(
+        &mut self,
+        mut settings: AppSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_library_view = self.app_settings.library_view_mode;
+        let library_view_changed =
+            self.app_settings.library_view_mode != settings.library_view_mode;
+        let entering_details =
+            settings.library_view_mode == crate::domain::app_settings::LibraryViewMode::Details;
+        match settings.library_view_mode {
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn => {
+                settings.library_hud_mode = LibraryHudMode::On;
+            }
+            crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                settings.library_hud_mode = LibraryHudMode::Off;
+            }
+            crate::domain::app_settings::LibraryViewMode::Details => {}
+        }
         if self.app_settings.theme_name != settings.theme_name {
             self.history_theme_revision = self.history_theme_revision.wrapping_add(1);
         }
@@ -618,16 +636,37 @@ impl LibraryWindow {
                 .set_navigation_resume(settings.resume_from_last_reading_position);
         }
         self.app_settings = settings;
-        if preview_geometry_changed {
-            let pointer_position = self
-                .preview
-                .pointer_context
-                .as_ref()
-                .map(|context| (context.screen_x, context.screen_y));
-            if let Some((x, y)) = pointer_position {
-                self.refresh_hover_preview_after_scan(x, y, cx);
-            } else if self.preview.target.is_some() || self.preview.hovered.is_some() {
+        if library_view_changed {
+            self.position_scroll_for_library_view(
+                previous_library_view,
+                self.app_settings.library_view_mode,
+            );
+            self.visible_artifact_demand_key = None;
+            self.grid_row_sizes = None;
+            if entering_details {
+                self.clear_card_thumbnail_display_demand();
+                self.publish_empty_card_priority_sets();
+                self.ctrl_wheel_delta = 0;
+                self.ctrl_wheel_pointer = None;
                 self.stop_preview(cx);
+            }
+        }
+        if preview_geometry_changed {
+            if self.app_settings.library_view_mode
+                == crate::domain::app_settings::LibraryViewMode::Details
+            {
+                self.stop_preview(cx);
+            } else {
+                let pointer_position = self
+                    .preview
+                    .pointer_context
+                    .as_ref()
+                    .map(|context| (context.screen_x, context.screen_y));
+                if let Some((x, y)) = pointer_position {
+                    self.refresh_hover_preview_after_scan(x, y, cx);
+                } else if self.preview.target.is_some() || self.preview.hovered.is_some() {
+                    self.stop_preview(cx);
+                }
             }
         }
         self.settings_revision = std::fs::metadata(AppSettings::settings_path())
@@ -664,8 +703,11 @@ impl LibraryWindow {
     }
 
     pub(super) fn cycle_hud_mode(&mut self, cx: &mut Context<Self>) {
-        self.app_settings.library_hud_mode = self.app_settings.library_hud_mode.next();
-        if let Some(context) = self.preview.pointer_context.as_ref() {
+        let next = self.app_settings.library_view_mode.next();
+        self.set_library_view_mode(next);
+        if next == crate::domain::app_settings::LibraryViewMode::Details {
+            self.stop_preview(cx);
+        } else if let Some(context) = self.preview.pointer_context.as_ref() {
             self.refresh_hover_preview_after_scan(context.screen_x, context.screen_y, cx);
         } else if self.preview.target.is_some() || self.preview.hovered.is_some() {
             self.stop_preview(cx);
@@ -677,6 +719,73 @@ impl LibraryWindow {
             .ok()
             .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
         cx.notify();
+    }
+
+    fn set_library_view_mode(&mut self, mode: crate::domain::app_settings::LibraryViewMode) {
+        let previous = self.app_settings.library_view_mode;
+        if previous == mode {
+            return;
+        }
+        self.position_scroll_for_library_view(previous, mode);
+        self.app_settings.library_view_mode = mode;
+        match mode {
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn => {
+                self.app_settings.library_hud_mode = LibraryHudMode::On;
+            }
+            crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                self.app_settings.library_hud_mode = LibraryHudMode::Off;
+            }
+            crate::domain::app_settings::LibraryViewMode::Details => {}
+        }
+        self.visible_artifact_demand_key = None;
+        self.grid_row_sizes = None;
+        if mode == crate::domain::app_settings::LibraryViewMode::Details {
+            self.clear_card_thumbnail_display_demand();
+            self.publish_empty_card_priority_sets();
+        }
+    }
+
+    fn position_scroll_for_library_view(
+        &mut self,
+        previous: crate::domain::app_settings::LibraryViewMode,
+        mode: crate::domain::app_settings::LibraryViewMode,
+    ) {
+        let previous_is_cards = matches!(
+            previous,
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn
+                | crate::domain::app_settings::LibraryViewMode::CardsHudOff
+        );
+        let next_is_cards = matches!(
+            mode,
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn
+                | crate::domain::app_settings::LibraryViewMode::CardsHudOff
+        );
+        if previous_is_cards && next_is_cards {
+            return;
+        }
+        let scroll_y = (-(self.grid_scroll.offset().y / px(1.))).max(0.0);
+        let columns = self.columns.max(1);
+        let anchor_item = match previous {
+            crate::domain::app_settings::LibraryViewMode::Details => {
+                (scroll_y / crate::gpui_port::window::LIBRARY_DETAILS_ROW_HEIGHT).floor() as usize
+            }
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn
+            | crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                let row = (scroll_y / self.grid_geometry.map_or(1.0, |g| g.row_pitch)) as usize;
+                row.saturating_mul(columns)
+            }
+        };
+        let target_y = match mode {
+            crate::domain::app_settings::LibraryViewMode::Details => {
+                anchor_item as f32 * crate::gpui_port::window::LIBRARY_DETAILS_ROW_HEIGHT
+            }
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn
+            | crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                (anchor_item / columns) as f32 * self.grid_geometry.map_or(1.0, |g| g.row_pitch)
+            }
+        };
+        self.grid_scroll
+            .set_offset(point(px(0.), px(-target_y.max(0.))));
     }
 
     pub(super) fn toggle_language(&mut self, cx: &mut Context<Self>) {
@@ -739,6 +848,11 @@ impl LibraryWindow {
         let pointer_position = (event.position.x / px(1.), event.position.y / px(1.));
         if event.modifiers.control {
             cx.stop_propagation();
+            if self.app_settings.library_view_mode
+                == crate::domain::app_settings::LibraryViewMode::Details
+            {
+                return;
+            }
             if delta == 0.0 {
                 return;
             }
@@ -1179,6 +1293,10 @@ impl LibraryWindow {
     }
 
     pub(super) fn can_start_book(&self, entry: &LibraryEntry) -> bool {
+        if self.app_settings.library_view_mode == LibraryViewMode::Details {
+            // Details does not queue display thumbnails, so explicit opens must not wait for one.
+            return true;
+        }
         let requires_ready_thumbnail = matches!(entry, LibraryEntry::Archive(_))
             || (matches!(entry, LibraryEntry::FolderBook(_))
                 && self.app_settings.folder_book_open_as_viewer);

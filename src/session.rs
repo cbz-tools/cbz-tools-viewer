@@ -359,6 +359,7 @@ impl SessionState {
     pub fn parse_sort_key(&self) -> SortKey {
         match self.sort_key.as_str() {
             "modified" => SortKey::Modified,
+            "extension" => SortKey::Extension,
             "size" => SortKey::Size,
             "page_count" => SortKey::PageCount,
             _ => SortKey::NameNatural,
@@ -430,6 +431,7 @@ pub fn sort_key_to_str(key: &SortKey) -> &'static str {
     match key {
         SortKey::NameNatural => "name",
         SortKey::Modified => "modified",
+        SortKey::Extension => "extension",
         SortKey::Size => "size",
         SortKey::PageCount => "page_count",
     }
@@ -444,7 +446,7 @@ pub fn sort_order_to_str(order: &SortOrder) -> &'static str {
 
 fn default_sort_order_for_key(key: &SortKey) -> SortOrder {
     match key {
-        SortKey::NameNatural => SortOrder::Asc,
+        SortKey::NameNatural | SortKey::Extension => SortOrder::Asc,
         SortKey::Modified | SortKey::Size | SortKey::PageCount => SortOrder::Desc,
     }
 }

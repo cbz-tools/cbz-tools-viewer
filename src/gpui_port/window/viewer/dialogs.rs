@@ -16,6 +16,7 @@ pub(super) enum ViewerDeleteKind {
     Range {
         low: u32,
         high: u32,
+        reopen_page: u32,
         entries: Option<Vec<String>>,
         all_pages_selected: bool,
         error: Option<String>,

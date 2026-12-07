@@ -26,6 +26,20 @@ impl ViewerCanvasPage {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ViewerCanvasHitRegion {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+impl ViewerCanvasHitRegion {
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left && x < self.left + self.width && y >= self.top && y < self.top + self.height
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ViewerCanvasWarmup {
     pub(super) page: u32,
@@ -153,11 +167,18 @@ impl ViewerCanvasInput {
 pub(super) struct ViewerCanvas {
     viewer: WeakEntity<ViewerWindow>,
     input: ViewerCanvasInput,
+    hit_test_generation: u64,
+    occlusion_hit_regions: Vec<ViewerCanvasHitRegion>,
 }
 
 impl ViewerCanvas {
     pub(super) fn new(viewer: WeakEntity<ViewerWindow>, input: ViewerCanvasInput) -> Self {
-        Self { viewer, input }
+        Self {
+            viewer,
+            input,
+            hit_test_generation: 0,
+            occlusion_hit_regions: Vec::new(),
+        }
     }
 
     pub(super) fn update_input(&mut self, input: ViewerCanvasInput, cx: &mut Context<Self>) {
@@ -166,7 +187,64 @@ impl ViewerCanvas {
             return;
         }
         self.input = input;
+        self.hit_test_generation = self.hit_test_generation.wrapping_add(1);
+        self.occlusion_hit_regions.clear();
         cx.notify();
+    }
+
+    pub(super) fn page_on_reading_area_side(
+        &self,
+        x: f32,
+        y: f32,
+        reading_area: (f32, f32, f32, f32),
+    ) -> Option<u32> {
+        if self.input.pending_placeholder_visible
+            || self
+                .occlusion_hit_regions
+                .iter()
+                .any(|region| region.contains(x, y))
+        {
+            return None;
+        }
+        if let Some(preview) = self.input.boundary_preview.as_ref() {
+            let preview_region = ViewerCanvasHitRegion {
+                left: reading_area.0 + preview.card_x,
+                top: reading_area.1 + preview.card_y,
+                width: preview.card_width,
+                height: preview.card_height,
+            };
+            if preview_region.contains(x, y) {
+                return None;
+            }
+        }
+
+        let reading_area_region = ViewerCanvasHitRegion {
+            left: reading_area.0,
+            top: reading_area.1,
+            width: reading_area.2,
+            height: reading_area.3,
+        };
+        if !reading_area_region.contains(x, y) || self.input.pages.len() != 2 {
+            return None;
+        }
+        // Canvas input pages are in rendered left-to-right order; the divider splits their slots.
+        let divider_x = reading_area_region.left + self.input.page_layout.divider_x?;
+        let rendered_page_index = if x < divider_x { 0 } else { 1 };
+        self.input
+            .pages
+            .get(rendered_page_index)
+            .map(|page| page.resolved.page)
+    }
+
+    fn record_occlusion_hit_region(&mut self, generation: u64, region: ViewerCanvasHitRegion) {
+        if self.hit_test_generation != generation {
+            return;
+        }
+        if let Some(current) = self.occlusion_hit_regions.first_mut() {
+            *current = region;
+        } else {
+            self.occlusion_hit_regions.push(region);
+        }
     }
 
     fn page_image_element(
@@ -400,6 +478,8 @@ impl ViewerCanvas {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let viewer = self.viewer.clone();
+        let canvas = cx.entity().downgrade();
+        let hit_test_generation = self.hit_test_generation;
         let mut card = div()
             .id("boundary-preview-card")
             .absolute()
@@ -527,12 +607,36 @@ impl ViewerCanvas {
                     ))
                     .child(preview.title.clone()),
             );
+        let occlusion_measurement = gpui_kit::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let region = ViewerCanvasHitRegion {
+                    left: bounds.origin.x / px(1.),
+                    top: bounds.origin.y / px(1.),
+                    width: bounds.size.width / px(1.),
+                    height: bounds.size.height / px(1.),
+                };
+                let canvas = canvas.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = canvas.update(cx, |canvas, _| {
+                        canvas.record_occlusion_hit_region(hit_test_generation, region);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+        card = card.child(occlusion_measurement);
         card.into_any_element()
     }
 }
 
 impl Render for ViewerCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Preview occlusion bounds come from the rendered card, so rebuild them
+        // whenever layout paints.
+        self.hit_test_generation = self.hit_test_generation.wrapping_add(1);
+        self.occlusion_hit_regions.clear();
         let input = &self.input;
 
         let visible_bounds: Option<(u32, u32)> = input.pages.iter().fold(None, |bounds, page| {

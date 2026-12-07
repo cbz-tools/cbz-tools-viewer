@@ -64,7 +64,6 @@ enum Setting {
     FolderAsViewer,
     ResumePage,
     OperationHelp,
-    OpenRebuilt,
     Browser,
     BrowserOpenMode,
 }
@@ -273,6 +272,7 @@ pub(super) fn merge_settings_edits(
         viewer_open_mode,
         reading_direction,
         library_hud_mode,
+        library_view_mode,
         library_hud_style,
         library_card_selection_style,
         library_wheel_speed,
@@ -280,7 +280,6 @@ pub(super) fn merge_settings_edits(
         folder_book_open_as_viewer,
         resume_from_last_reading_position,
         viewer_show_operation_help,
-        open_rebuilt_cbz_in_new_viewer,
         web_search_browser,
         web_search_open_mode,
     );
@@ -1267,10 +1266,6 @@ impl SettingsWindow {
                 self.settings.viewer_show_operation_help =
                     !self.settings.viewer_show_operation_help;
             }
-            OpenRebuilt => {
-                self.settings.open_rebuilt_cbz_in_new_viewer =
-                    !self.settings.open_rebuilt_cbz_in_new_viewer
-            }
             Browser => {
                 let browsers = &self.available_web_search_browsers;
                 if let Some(index) = browsers
@@ -1333,10 +1328,6 @@ impl SettingsWindow {
             }
             OperationHelp => {
                 self.settings.viewer_show_operation_help = defaults.viewer_show_operation_help
-            }
-            OpenRebuilt => {
-                self.settings.open_rebuilt_cbz_in_new_viewer =
-                    defaults.open_rebuilt_cbz_in_new_viewer
             }
             Browser => self.settings.web_search_browser = defaults.web_search_browser,
             BrowserOpenMode => self.settings.web_search_open_mode = defaults.web_search_open_mode,
@@ -1676,12 +1667,6 @@ impl SettingsWindow {
             }
             (Setting::OperationHelp, UiLanguage::Japanese) => {
                 "Viewerの操作ヘルプを表示します。".into()
-            }
-            (Setting::OpenRebuilt, UiLanguage::English) => {
-                "Opens the rebuilt archive in a separate Viewer window after pages are removed.".into()
-            }
-            (Setting::OpenRebuilt, UiLanguage::Japanese) => {
-                "ページ削除後、再構築したアーカイブを別のViewerウィンドウで開きます。".into()
             }
             (Setting::WorkerCount, UiLanguage::English) => {
                 "Sets how many pages are processed in the background. Higher values can increase CPU and memory use.".into()

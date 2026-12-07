@@ -114,6 +114,26 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
     }
 }
 
+/// Rebuilds the ZIP Page Map with FAST and never reads a previous map or uses SLOW.
+pub fn bootstrap_viewer_page_map_fresh_cbz(entry: &BookMeta) -> ViewerPageMapMode {
+    if book_source_kind(entry.path.as_ref()) != BookSourceKind::Zip {
+        return ViewerPageMapMode::Unavailable;
+    }
+    let revision = source_revision_for_entry(entry);
+    let cache = open_page_map_cache();
+    if let Some(cache) = cache.as_ref()
+        && let Err(error) = cache.remove_page_maps_by_id(&entry.id)
+    {
+        tracing::debug!(
+            path = %entry.path.display(),
+            error = %error,
+            "fresh viewer page map could not clear old cache"
+        );
+        return ViewerPageMapMode::Unavailable;
+    }
+    bootstrap_zip_page_map(entry, revision, &cache, &None)
+}
+
 fn bootstrap_zip_page_map(
     entry: &BookMeta,
     revision: SourceRevision,

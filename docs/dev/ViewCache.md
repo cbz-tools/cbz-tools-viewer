@@ -14,7 +14,7 @@ View Cacheは、GPUIがViewのlayout／paint結果を再利用する最適化で
 |---|---|
 | Viewer Coordinator | Document、ページ処理、Worker／IPC、非同期静止画生成要求と結果採用、Frame Store、画像のpin／drop順序、表示Entity向け入力を管理する。 |
 | Viewer RenderImage Worker | BGRA8 FrameDataからCPU上のRenderImageだけを生成し、request ID付き結果を弱Entityへ返す。Window/App、L1/L2/SPAD状態、GPUを操作しない。 |
-| Library Coordinator | 蔵書・履歴データ、Worker／IPC、ファイル操作、世代・要求、サムネイルStore、表示入力、Grid／History需要を管理する。 |
+| Library Coordinator | 蔵書・履歴データ、Worker／IPC、ファイル操作、世代・要求、サムネイルStore、表示入力、Cards／Details／History需要を管理する。 |
 | 表示Entity | 入力を描画し、表示を変える操作を自身の状態または親へのイベントとして扱う。モデルやWorkerを直接変更しない。 |
 | Presentation Update | Libraryの状態変化を描画前に表示入力へ反映し、必要な差分通知と需要reconcileを行う。 |
 | View Cache | 明示された境界内でGPUIのlayout／paint結果を再利用する。Coordinatorの処理やデータ更新は代行しない。 |
@@ -33,7 +33,7 @@ View Cacheは、GPUIがViewのlayout／paint結果を再利用する最適化で
 | Library | Tree | あり | VirtualList、スクロール、展開、選択などをTree Entityの入力・イベントで更新する。 |
 | Library | History | あり | 履歴入力差分とHistory Entityの状態変化で無効化する。 |
 | Library | Filter | なし | 可変自然高の内容を外側のスクロール領域が所有する。固定された境界では内容高とスクロール範囲の契約を保てない。 |
-| Library | Grid、Preview、Dialogs、Coordinator | なし | 既存の親子更新、画像寿命、需要、modal状態の境界を維持する。 |
+| Library | Cards／Details、Preview、Dialogs、Coordinator | なし | CardsとDetailsは同じGrid Entityと共通モデルを使い、親子更新、画像寿命、需要、modal状態の境界を維持する。 |
 
 キャッシュ適用範囲は表示責務とレイアウト契約に基づく。キャッシュのない部品へ一律に適用しない。特にFilterは、可変高の内容を含めたスクロール範囲を保つ別のレイアウト設計が成立するまで通常配置とする。
 
@@ -59,9 +59,19 @@ Entity内のhover、focus、選択、タブ切替、展開などが表示に影�
 
 HistoryはCoordinatorの履歴一覧・行レイアウト再利用を使い、全履歴の画像mapを毎回複製しない。画像mapの変更はHistory画像入力の無効化に使い、履歴内容に対する需要revisionとは別に管理する。両者の役割を混同せず、実際の入力差分がないときに無用な通知を発行しない。
 
+## Library表示モード
+
+Libraryの表示モードは `CardsHudOn`、`CardsHudOff`、`Details` の3値を設定へ保存する。既存の `library_hud_mode` しかない設定は、ONを `CardsHudOn`、OFFを `CardsHudOff` として読み込む。HUD ON/OFFは同じカード表示の描画オプションであり、別の項目モデルや選択状態を持たない。
+
+CardsとDetailsは同じ `LibraryGrid` Entityを使う。Coordinatorから渡す `visible` の順序、`BookId`、選択集合、検索・scope・sort、メタデータ、サムネイルStoreを共用する。クリック、複数選択、右クリックメニュー、開く操作は同じevent購読と親Coordinator経路へ返す。表示切替は再scanやsort更新を起こさず、現在のselectionとfilterを維持する。スクロール位置はモードの行レイアウトに合わせて可視先頭項目を概ね保つ。
+
+Detailsは1項目を1行で描くVirtualListを使い、固定headerをスクロール領域の外へ置く。ファイル名の先頭には既存の種類アイコンだけを置き、cover／thumbnailは表示しない。列はName、Date modified、Type、Size、Reading stateで、Nameが残りの幅を使い、ほかの列幅は固定する。Reading stateは共通のカードHUD読書状態ラベル（未読、読書進捗または既読）を使う表示専用列で、sort actionを持たない。行高・描画用可視行・選択項目のrevealはDetails用のview geometryで計算する。ヘッダー操作は共通の `set_sort` 経路を呼び、ツールバーのソートキー・昇順／降順と同じ状態を更新する。Name、Date modified、Type、Sizeの4列だけがソート可能で、TypeはExtensionへ対応する。拡張子の比較は大文字・小文字を無視し、同じ拡張子内のファイル名順は自然昇順のまま保つ。PageCountはセッション互換性に残すが、ツールバーとDetailsの列見出しには出さない。
+
+Detailsの可視行rangeは描画だけに使い、thumbnail用の可視range／先読みrangeを計算・管理せず、thumbnail display taskを要求しない。Detailsへ入るとカード表示のdisplay demandと未実行のdisplay requestを空にして、進行中requestの結果は既存のrequest／generation判定に委ねる。共有thumbnail cacheは保持し、Detailsから戻ったときは現在のカード可視rangeで既存のrequest経路を再開する。Page Mapとbackground artifact処理は独立した需要として継続する。Detailsの行はhover／pointer-move preview eventを発行しない。モード移行時は既存preview状態を停止し、詳細表示から動画・アニメーション・ページscrub requestを開始しない。
+
 ## スクロールと需要管理
 
-VirtualListの実レイアウト後に得たviewportと現在のscroll offsetを、一覧の可視範囲およびサムネイル需要へ反映する。初回表示、タブ切替、スクロール、Scrollbar操作、左pane／Windowのresizeで必要な計測とreconcileを進める。実寸法やscroll位置に変化がないときは余分な再計算を行わない。
+CardsではVirtualListの実レイアウト後に得たviewportと現在のscroll offsetを、thumbnail表示の可視range／先読みrangeと需要へ反映する。Detailsでは同じ計測を描画行の範囲にだけ使い、thumbnail表示需要へ流用しない。初回表示、タブ切替、スクロール、Scrollbar操作、左pane／Windowのresizeで必要な計測とreconcileを進める。実寸法やscroll位置に変化がないときは余分な再計算を行わない。
 
 Historyのwheel操作とScrollbar操作は、History Entityのイベント／notify観測経路から需要を更新する。要求キーとgenerationによる重複・旧要求の抑止を維持する。キャッシュがpaintを再利用している場合にも、スクロール位置やviewportの変化に応じた需要更新が止まらない構造とする。
 

@@ -191,7 +191,6 @@ pub(super) fn library_filter_row(
     } else {
         crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::MutedForeground)
     };
-    let accent = crate::gpui_port::theme::color(cx, crate::gpui_port::theme::UiColor::Accent);
     let mut icon_slot = div()
         .w(px(16.))
         .h(px(16.))
@@ -209,13 +208,8 @@ pub(super) fn library_filter_row(
         .flex()
         .items_center()
         .gap(px(8.))
-        .pl(px(6. + indentation))
+        .pl(px(16. + indentation))
         .pr(px(8.))
-        .child(div().w(px(2.)).h(px(16.)).rounded(px(1.)).bg(if selected {
-            accent
-        } else {
-            rgba(0x00000000).into()
-        }))
         .child(icon_slot)
         .child(
             div()

@@ -32,6 +32,7 @@ pub fn run(launch: LaunchOptions) -> Result<()> {
                 resume_enabled: app.resume_from_last_reading_position,
                 requested_start_page: launch.viewer_start_page,
                 map_make_skip: launch.map_make_skip,
+                fresh_cbz_page_map: false,
                 snapshot_only: launch.viewer_snapshot_only_ipc,
                 prepare_spad_storage: launch.pipe_name.is_some()
                     && !launch.viewer_snapshot_only_ipc,
@@ -46,6 +47,9 @@ pub fn run(launch: LaunchOptions) -> Result<()> {
         .with_assets(crate::gpui_port::assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            if launch.mode == StartupMode::Library {
+                cx.set_cursor_hide_mode(gpui_kit::CursorHideMode::Never);
+            }
             init_library_keybindings(cx);
             viewer::init_keybindings(cx);
             crate::gpui_port::configure_source_theme(cx);

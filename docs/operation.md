@@ -36,7 +36,7 @@ Settings use **six categories in a left navigation pane**, with the controls on 
 | --- | --- |
 | Appearance | Theme, card size, HUD font size, HUD style, card selection style |
 | Library | Mouse-wheel speed, opening image folders as books |
-| Viewer | Default quality and reading direction, resume reading, operation help, opening a rebuilt archive |
+| Viewer | Default quality and reading direction, resume reading, operation help |
 | Performance | Background workers, L1/L2 caches, PC resources, disk cache, Danger Zone, SPAD ratio |
 | External Tools | External program definitions and execution modes |
 | Web Search | Browser, open mode, search destinations |
@@ -66,9 +66,8 @@ Existing value ranges, steps, immediate application, and persistence are unchang
 
 * **Display:** Choose the global default Viewer quality.
 * **Reading direction:** Choose the default right-to-left or left-to-right page order.
-* **Startup:** Choose whether to resume from the last reading position.
+* **Startup:** Choose whether to open at the last reading position. The Viewer records the last displayed page when a regular standalone Viewer closes, even when resume is off; this setting controls the next start page only.
 * **Show operation help** (setting key: `viewer_show_operation_help`): This checkbox is on by default. In a windowed Viewer, it shows operation keys and their actions at the lower left. It is hidden in fullscreen, while a delete dialog is open, and when there is no page to display. Closing Settings saves the change. An already-open Viewer reloads the saved value the next time it opens a book; a newly started Viewer uses it at startup.
-* **Page deletion:** Open a rebuilt archive in a new Viewer is off by default. When off, the current Viewer only moves to the next book. When on, the rebuilt archive also opens in another Viewer window.
 
 ### External Tools settings
 
@@ -103,6 +102,12 @@ The path field, configured External Tools, Viewer opening mode, sorting, search,
 
 The single Viewer opening mode icon shows the current setting. Click it to switch how the next Viewer opens from Library, windowed or fullscreen. The setting is saved and restored after restart. F11 changes an already open Viewer separately.
 
+The `HUD` button cycles through `HUD on` card view, `HUD off` card view, and `Details`, then returns to `HUD on`. HUD on and off use the same card layout. In Details, this same button shows the GPUI Kit `Menu` icon; card modes keep the existing HUD text and treatment. The selected view is saved and restored after restart. Existing settings that only stored HUD on/off open in the matching card view.
+
+Details shows one item per row with its existing file-kind icon only, filename, date modified, type, size, and reading state. It does not display or request a thumbnail. The filename column uses the remaining width; the other columns have fixed widths and cannot be dragged. Folders show `—` for size; folder sizes are not calculated recursively. Only visible rows are drawn. The reading-state column uses the same unread, progress, and read labels as the card HUD and is display-only.
+
+Click one of the Name, Date modified, Type, or Size headers to sort by that field. Click the active header again to reverse its direction. The Reading state column has no sort action. The arrow identifies the active sortable field, and the toolbar's sort criterion and direction controls stay in sync with the headers. A sort without a matching column, such as Pages restored from an older session, has no header arrow. The toolbar offers Name, Modified, Extension, and Size; Extension sorts without case sensitivity, with filenames in natural ascending order within each extension. Pages remains available only to restore older saved sessions and is not offered in the menu. Sorting uses the shared Library order and preserves ordinary selection by item ID; the existing `Ctrl+A` selection is cleared when the order changes. Switching views keeps the current search, filters, order, and selection.
+
 ### Library left pane
 
 The Library left pane has three tabs: `Library`, `Filter`, and `History`.
@@ -121,7 +126,7 @@ Use the `Show / hide library` button at the top left to toggle the left pane. It
 | Enter | Open book |
 | Alt+Enter | Show properties for the selected item |
 | Delete | Delete selected book |
-| F2 | Rename |
+| F2 | Rename the selected archive. In Details view, edit the name without its extension in the row. Enter saves; Esc cancels. Clicking elsewhere does not save. Card view uses the rename dialog. |
 | Ctrl+A | Select all |
 | Ctrl+C | Copy path |
 | Ctrl+L / Alt+D | Edit the path field |
@@ -130,6 +135,7 @@ Use the `Show / hide library` button at the top left to toggle the left pane. It
 | Alt+← / Alt+→ | Go back / forward in folder-navigation history |
 | Alt+↑ | Go to the parent folder |
 | F5 | Reload the current folder |
+| Up / Down in Details | Select the previous / next row |
 | Ctrl+Wheel Up | Increase thumbnail display size by one step |
 | Ctrl+Wheel Down | Decrease thumbnail display size by one step |
 
@@ -141,12 +147,13 @@ The thumbnail display width can be changed from 120 to 660 px in 20 px steps. Th
 * On the Library grid, Ctrl+Wheel Up / Down increases or decreases the size by 20 px per wheel notch.
 * Values changed with Ctrl+Wheel are saved to settings and restored on the next launch.
 * Normal wheel input continues to scroll the Library vertically.
+* Ctrl+Wheel thumbnail resizing applies to card views; it does not resize the Details rows.
 * Thumbnail width itself is not stretched to fill the available row width. Extra horizontal space is distributed evenly across the left edge, right edge, and gaps between columns.
 * The existing minimum inter-column gap is always preserved. A partially filled final row keeps the same column positions as the rows above it.
 
-### Video thumbnail preview
+### Video thumbnail preview in card views
 
-For video files, hovering over the thumbnail starts a preview after a short delay.
+In either card view, hovering over a video thumbnail starts a preview after a short delay. Details does not start hover previews or scrubbing and does not request those preview frames.
 
 * Hover outside the filename HUD area to play an automatic preview from 10% to 90% of the video.
 * Hover over the filename HUD area and move left or right to scrub through the same 10% to 90% range.
@@ -154,9 +161,9 @@ For video files, hovering over the thumbnail starts a preview after a short dela
 * Moving between the preview area and scrub area switches modes immediately.
 * Moving the pointer away restores the normal thumbnail.
 
-### Animated-image thumbnail preview
+### Animated-image thumbnail preview in card views
 
-After a short hover delay, Archive, image-folder, and image-file thumbnails play animated WebP / GIF in place. For books, only the first image is used; changing the Library cover does not change the preview source. APNG is shown as a static thumbnail in the Library.
+In either card view, Archive, image-folder, and image-file thumbnails play animated WebP / GIF in place after a short hover delay. For books, only the first image is used; changing the Library cover does not change the preview source. APNG is shown as a static thumbnail in the Library. Details does not start hover previews or scrubbing and does not request those preview frames.
 
 * Hover outside the filename HUD area to play the animated WebP / GIF automatically.
 * Hover over the filename HUD area and move left or right to immediately show the still frame at that point in the animation.
@@ -165,7 +172,7 @@ After a short hover delay, Archive, image-folder, and image-file thumbnails play
 * Moving between the preview area and scrub area switches modes immediately.
 * Moving the pointer away restores the normal thumbnail.
 
-### Static-image thumbnail scrubbing
+### Static-image thumbnail scrubbing in card views
 
 For multi-page image books with an available Page Map, Static Scrub can be used on Archive, FolderBook, EPUB image book, and RAR/CBR entries. Multi-page books use the page axis even when a page is animated.
 
@@ -188,7 +195,7 @@ You can show only books that are marked as favorites.
 
 You can filter books by Unread / Reading / Read. Counts are shown.
 
-Reading status updates automatically from Viewer progress. Closing a book before the end marks it as Reading, and closing it after showing the last page marks it as Read.
+Reading status updates automatically from Viewer progress. Closing a book before the end marks it as Reading, and closing it after showing the last page marks it as Read. A regular standalone Viewer also saves the last displayed page on normal close, regardless of the resume setting.
 
 ### Extensions
 
@@ -245,6 +252,8 @@ The Viewer uses the same filename-token menu and token selection as the Library.
 The meaning of ← / → and A / D changes depending on the reading direction.
 You can also navigate pages with the progress bar at the bottom.
 
+In a Library-connected Viewer, trying to go to the previous page while the first page is displayed, or to the next page while the last page is displayed, shows an adjacent-book preview when available. This works windowed or fullscreen. Reaching the first or last page alone does not request a preview; slideshow, standalone, snapshot-only, disconnected, and missing-neighbor cases show no card. Click the card or press Enter to open that book; the preview never opens it automatically. Card placement follows the RTL/LTR reading direction. ↑ / W and ↓ / S continue to navigate directly between books.
+
 ### Book navigation
 
 | Action | Result |
@@ -274,21 +283,24 @@ If the Viewer was opened in fullscreen from the Library, ESC closes it. An activ
 
 Book deletion is available in a Library-connected Viewer. Deleting an image folder removes the whole folder.
 
-### Page range delete and archive rebuild
+### Page deletion and archive rebuild
 
 This operation rewrites or replaces the archive.
 It is available only for ZIP/CBZ and RAR/CBR books opened in a Library-connected Viewer.
 FolderBook, EPUB, and ImageFile are not supported.
 
+When no deletion range is marked, right-click an image page and choose `Delete this page and rebuild archive (p.X)` to remove that exact page, including either side of a spread. It uses the same confirmation as range deletion. After a successful rebuild, the same Viewer reopens at the next surviving page, or the last remaining page when deleting from the tail. The rebuilt CBZ gets a fresh FAST Page Map before display so spread pairing is recalculated. If the archive was replaced but the Viewer cannot reopen it, the message says the archive was updated; do not retry the deletion.
+
+RAR/CBR rebuilds create a CBZ beside the source. If that CBZ already exists, it is left untouched and the rebuild is rejected.
+
 You cannot delete all image pages.
-If rebuild fails, the selected range is kept so you can retry.
+If the rebuild stops before replacing the original and the Viewer can confirm that the source is unchanged, the selected range is kept so you can retry. If the result is unconfirmed, check the archive in the Library before trying again.
 
 Actions:
 
 * `M`
-  With no mark, mark Start using the smaller displayed page.
-  With Start only, mark End using the larger displayed page.
-  With Start and End, restart from the smaller displayed page.
+  Select the displayed page in single-page mode, regardless of the cursor. In a spread, the cursor over a displayed left or right page area, including its assigned margins, selects that physical page. Outside the page areas, such as over the toolbar or progress bar, use the lower-numbered visible physical page regardless of reading direction.
+  With no mark, mark Start on the selected page. With Start only, mark End on the selected page. With Start and End, restart from the selected page.
 * `Esc`
   While a range is selected, clear the current mark.
   Otherwise, keep the existing behavior.
@@ -296,7 +308,7 @@ Actions:
   When Start and End exist, open Delete Pages.
   Otherwise, delete the current book.
 * Right-click
-  Use the clicked image page as Start or End.
+  Choose `Delete this page and rebuild archive (p.X)` to remove the clicked image page, or use the clicked page as Start or End for a range. Single-page deletion is hidden while a range is being marked or is fully marked.
 * Left-bottom help
   Shows `Range: S=...` / `Range: S=... E=...` while a range is selected.
 
@@ -322,7 +334,7 @@ Animated WebP / GIF and APNG (.png) are played back as animations. Spread view i
 
 ### Right-click menu
 
-Right-click the image display area to access filename-token actions, cover settings, and page-range deletion. Cover settings and range deletion appear according to the book type and Viewer mode.
+Right-click the image display area to access filename-token actions, cover settings, single-page deletion, and page-range deletion. The page deletion actions use the clicked image, including the clicked side of a spread. They appear according to the book type and Viewer mode.
 
 `Set cover` changes the Library cover thumbnail.
 

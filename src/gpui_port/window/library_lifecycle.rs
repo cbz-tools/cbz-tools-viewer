@@ -282,6 +282,8 @@ impl LibraryWindow {
             last_synced_directory: initial_directory,
             clear_path_input_pending: false,
             path_editing: false,
+            inline_rename: None,
+            inline_rename_generation: 0,
             pending_scan_restore: None,
             pending_drop_select: None,
             pending_manual_reload_restore: None,
@@ -355,7 +357,6 @@ impl LibraryWindow {
             settings_panel: None,
             pending_settings_panel_reload: None,
             columns: 4,
-            grid_available_width: 0.0,
             grid_scrollbar_visible: false,
             grid_viewport_height: None,
             grid_geometry: None,
@@ -436,6 +437,13 @@ impl LibraryWindow {
                     } => {
                         if let Some(at) = this.visible_grid_index_for_id(id, *visible_revision) {
                             this.preview_pointer_move(at, *x, *y, cx);
+                        }
+                    }
+                    library_grid_entity::LibraryGridEvent::Sort(key) => {
+                        if this.model.sort_key == key.clone() {
+                            this.reverse_sort(cx);
+                        } else {
+                            this.select_sort_key(key.clone(), cx);
                         }
                     }
                 }

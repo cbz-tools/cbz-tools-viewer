@@ -10,6 +10,12 @@ struct RebuildSelectedImagesRequest<'a> {
     expires_at_unix_ms: u64,
 }
 
+enum DeleteCloseSelectionPlan {
+    NoChange,
+    Select(PathBuf),
+    Clear,
+}
+
 impl LibraryWindow {
     pub(super) fn set_search_input_value(&mut self, value: String, cx: &mut Context<Self>) {
         self.pending_search_input_value = Some(value.clone());
@@ -123,7 +129,6 @@ impl LibraryWindow {
     pub(super) fn handle_ipc(&mut self, event: LibraryIpcRequest, cx: &mut Context<Self>) {
         let current = event.current_path;
         let launch_image_order_snapshot = event.initial_image_order_snapshot;
-        let mut rebuilt_viewer_path = None;
         let response = match event.message {
             ViewerToLibrary::RequestViewerState {
                 request_id,
@@ -256,28 +261,24 @@ impl LibraryWindow {
                 (event.delete_peer_pid, owner_token),
                 cx,
             ),
-            ViewerToLibrary::RebuildSelectedImagesAsCbzAndNext {
+            ViewerToLibrary::RebuildSelectedImagesAsCbz {
                 request_id,
                 book_id,
                 path,
                 owner_token,
                 expires_at_unix_ms,
                 delete_entries,
-            } => {
-                let (response, open_path) = self.handle_rebuild_selected_images_ipc(
-                    RebuildSelectedImagesRequest {
-                        request_id,
-                        current: &path,
-                        book_id: &book_id,
-                        delete_entries,
-                        owner: (event.delete_peer_pid, owner_token),
-                        expires_at_unix_ms,
-                    },
-                    cx,
-                );
-                rebuilt_viewer_path = open_path;
-                response
-            }
+            } => self.handle_rebuild_selected_images_ipc(
+                RebuildSelectedImagesRequest {
+                    request_id,
+                    current: &path,
+                    book_id: &book_id,
+                    delete_entries,
+                    owner: (event.delete_peer_pid, owner_token),
+                    expires_at_unix_ms,
+                },
+                cx,
+            ),
             ViewerToLibrary::ShowBookDeletedInLibrary { .. } => {
                 let _ = cx.update_window(self.window_handle, |_, window, cx| {
                     self.show_library_notification("Deleted 1 item(s)", None, window, cx);
@@ -287,27 +288,6 @@ impl LibraryWindow {
             ViewerToLibrary::Closed => None,
         };
         let _ = event.respond.send(response);
-        if let Some(path) = rebuilt_viewer_path {
-            self.model.record_book_open(&path);
-            self.launch_viewer_process(
-                ViewerProcessLaunch {
-                    path: path.clone(),
-                    status_path: path,
-                    start_page: None,
-                    snapshot_only: false,
-                    connect_library: true,
-                    ipc_initial_path: None,
-                    image_order_snapshot: None,
-                    geometry: self.viewer_launch_geometry,
-                    error_context: "Archive updated. Rebuilt Viewer startup",
-                    confirm_open: true,
-                    resources: self.resources.clone(),
-                    app_settings: self.app_settings.clone(),
-                    settings_revision: self.settings_revision,
-                },
-                cx,
-            );
-        }
     }
 
     pub(super) fn handle_delete_book_ipc(
@@ -369,6 +349,11 @@ impl LibraryWindow {
                 )
             })
         });
+        let close_selection = if continue_reading {
+            DeleteCloseSelectionPlan::NoChange
+        } else {
+            self.delete_close_selection_plan(current)
+        };
         let saved =
             crate::domain::archive_settings::SavedBookPaths::load(self.model.book_settings.paths());
         let settings = saved.capture(current, was_directory, delete_guard.removal_key(current));
@@ -423,9 +408,23 @@ impl LibraryWindow {
                     self.model.session.selected_path =
                         Some(target.path.to_string_lossy().into_owned());
                     self.pending_navigation_selection = Some(target.path.clone());
-                } else {
+                } else if continue_reading {
                     if self.model.entries.is_empty() {
                         self.model.session.selected_path = None;
+                    }
+                } else {
+                    match close_selection {
+                        DeleteCloseSelectionPlan::NoChange => {}
+                        DeleteCloseSelectionPlan::Select(path) => {
+                            self.model.session.selected_path =
+                                Some(path.to_string_lossy().into_owned());
+                            self.pending_navigation_selection = Some(path);
+                        }
+                        DeleteCloseSelectionPlan::Clear => {
+                            self.model.clear_selection();
+                            self.model.session.selected_path = None;
+                            self.pending_navigation_selection = None;
+                        }
                     }
                 }
                 self.model.session.save_library_fields();
@@ -461,11 +460,49 @@ impl LibraryWindow {
         }
     }
 
+    fn delete_close_selection_plan(&self, current: &Path) -> DeleteCloseSelectionPlan {
+        let visible = &self.model.visible;
+        let Some(current_at) = visible.iter().position(|index| {
+            self.model.entries.get(*index).is_some_and(|entry| {
+                matches!(
+                    entry,
+                    LibraryEntry::Archive(_) | LibraryEntry::FolderBook(_)
+                ) && crate::util::path_eq::paths_equivalent_for_selection(entry.path(), current)
+            })
+        }) else {
+            return DeleteCloseSelectionPlan::NoChange;
+        };
+        let visible_book_path = |index: usize| {
+            let entry = self.model.entries.get(index)?;
+            if matches!(
+                entry,
+                LibraryEntry::Archive(_) | LibraryEntry::FolderBook(_)
+            ) && entry.path().exists()
+            {
+                Some(entry.path().to_path_buf())
+            } else {
+                None
+            }
+        };
+        let next = visible[current_at + 1..]
+            .iter()
+            .find_map(|index| visible_book_path(*index));
+        if let Some(path) = next {
+            return DeleteCloseSelectionPlan::Select(path);
+        }
+        visible[..current_at]
+            .iter()
+            .rev()
+            .find_map(|index| visible_book_path(*index))
+            .map(DeleteCloseSelectionPlan::Select)
+            .unwrap_or(DeleteCloseSelectionPlan::Clear)
+    }
+
     fn handle_rebuild_selected_images_ipc(
         &mut self,
         request: RebuildSelectedImagesRequest<'_>,
         cx: &mut Context<Self>,
-    ) -> (Option<LibraryToViewer>, Option<PathBuf>) {
+    ) -> Option<LibraryToViewer> {
         use crate::gpui_port::book_access::DeleteGuard;
         use crate::infra::archive::{
             cbz_rebuild::{
@@ -484,25 +521,19 @@ impl LibraryWindow {
             expires_at_unix_ms,
         } = request;
 
-        let finish = |outcome, open| {
-            (
-                Some(LibraryToViewer::RebuildFinished {
-                    request_id,
-                    outcome,
-                }),
-                open,
-            )
+        let finish = |outcome| {
+            Some(LibraryToViewer::RebuildFinished {
+                request_id,
+                outcome,
+            })
         };
-        let rejected = |message: String| finish(RebuildOutcome::OriginalIntact { message }, None);
+        let rejected = |message: String| finish(RebuildOutcome::OriginalIntact { message });
         let denied = |code| {
-            (
-                Some(LibraryToViewer::Error {
-                    request_id,
-                    code,
-                    retryable: false,
-                }),
-                None,
-            )
+            Some(LibraryToViewer::Error {
+                request_id,
+                code,
+                retryable: false,
+            })
         };
         let expired = || unix_time_ms() >= expires_at_unix_ms;
         if expired() {
@@ -540,106 +571,139 @@ impl LibraryWindow {
             Ok(plan) => plan,
             Err(error) => return rejected(error.to_string()),
         };
-        let (guard, output_key) =
-            match DeleteGuard::for_rebuild(current, &plan.output_path, peer_pid, token) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    return rejected(error.feedback(self.app_settings.ui_language, current));
-                }
-            };
+        let (guard, _) = match DeleteGuard::for_rebuild(current, &plan.output_path, peer_pid, token)
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                return rejected(error.feedback(self.app_settings.ui_language, current));
+            }
+        };
         if expired() {
             return rejected("The rebuild request expired before it started.".into());
         }
         let output = plan.output_path.clone();
-        let saved =
-            crate::domain::archive_settings::SavedBookPaths::load(self.model.book_settings.paths());
-        let settings = saved.capture(current, false, guard.removal_key(current));
-        let output_settings = saved.capture(&output, false, &output_key);
+        let source_modified =
+            match std::fs::metadata(current).and_then(|metadata| metadata.modified()) {
+                Ok(modified) => modified,
+                Err(error) => {
+                    return rejected(format!("Could not read the source modified time: {error}"));
+                }
+            };
         let prepared = match prepare_cbz_rebuild_tmp(plan) {
             Ok(prepared) => prepared,
             Err(error) => return rejected(format!("{error:#}")),
         };
+        if let Err(error) = std::fs::File::options()
+            .write(true)
+            .open(&prepared.plan.tmp_path)
+            .and_then(|file| file.set_modified(source_modified))
+        {
+            if let Err(cleanup) = std::fs::remove_file(&prepared.plan.tmp_path) {
+                tracing::warn!(%cleanup, path = %prepared.plan.tmp_path.display(), "rebuild temp cleanup failed");
+            }
+            return rejected(format!(
+                "Could not preserve the source modified time: {error}"
+            ));
+        }
         if let Err(error) = guard.verify_rebuild_source(current) {
             if let Err(cleanup) = std::fs::remove_file(&prepared.plan.tmp_path) {
                 tracing::warn!(%cleanup, path = %prepared.plan.tmp_path.display(), "rebuild temp cleanup failed");
             }
             return rejected(error.feedback(self.app_settings.ui_language, current));
         }
-        let committed = finalize_cbz_rebuild_prepared_tmp(prepared);
-        let committed = match committed {
+        let old_id = entry.thumb_id().unwrap_or_else(|| book_id.clone());
+        let rebuilt_id = BookId::from_path(&output);
+        let mut artifact_ids = vec![old_id.clone()];
+        if rebuilt_id != old_id {
+            artifact_ids.push(rebuilt_id.clone());
+        }
+        let artifact_gate = self.artifact_gate.clone();
+        let _artifact_guard = artifact_gate.write();
+        let transaction = finalize_cbz_rebuild_prepared_tmp(prepared);
+        if let Err(error) = &transaction {
+            log_cbz_rebuild_transaction_failure(error);
+            let source_intact = guard.verify_rebuild_source(current).is_ok();
+            if !matches!(error, CbzRebuildTransactionFailure::RecoveryRequired { .. })
+                && source_intact
+            {
+                return rejected(error.to_string());
+            }
+        }
+
+        let incarnation = guard.record_removal(current);
+        for id in &artifact_ids {
+            self.thumb_worker.remove_book_cache(id.clone());
+            self.cancel_background_thumbnail_job_for(id);
+            self.page_map_failure_cache.remove(id);
+            self.model.remove_static_page_map_count(id);
+            self.clear_deleted_thumbnail_state(id, cx);
+            if self.preview.target.as_ref() == Some(id) {
+                self.stop_preview(cx);
+            }
+            crate::infra::cache::remove_disk_thumbs_by_id(id);
+            crate::infra::cache::remove_disk_page_maps_by_id(id);
+            crate::infra::cache::remove_artifact_failures_by_id(id);
+        }
+        if transaction.is_ok() {
+            self.thumbnail_store
+                .set_force_reload(rebuilt_id.clone(), true);
+        }
+        self.page_map_failure_revision = self.page_map_failure_revision.wrapping_add(1);
+
+        let committed = match transaction {
             Ok(committed) => committed,
             Err(error) => {
-                log_cbz_rebuild_transaction_failure(&error);
-                if !matches!(error, CbzRebuildTransactionFailure::RecoveryRequired { .. })
-                    && guard.verify_rebuild_source(current).is_ok()
-                {
-                    return rejected(error.to_string());
-                }
                 let message = format!(
                     "Rebuild result requires inspection. Check the source, output and backup in Library before reopening.\n{error}"
                 );
                 self.status = message.clone();
                 cx.notify();
-                return finish(RebuildOutcome::InspectDisk { message }, None);
+                return finish(RebuildOutcome::InspectDisk { message });
             }
         };
 
-        let books = self.model.navigation_books_for_delete(current);
-        let next_path = crate::util::book_nav::move_target_path(
-            &books,
-            current,
-            crate::util::book_nav::NavDirection::Next,
-            false,
-        )
-        .or_else(|| {
-            crate::util::book_nav::move_target_path(
-                &books,
-                current,
-                crate::util::book_nav::NavDirection::Previous,
-                false,
-            )
-        });
-
-        // The transaction has changed the archive on disk. Retire the old
-        // incarnation and clear resume before scanning or launching the output.
-        let incarnation = guard.record_removal(current);
-        let replacement = std::fs::canonicalize(&output);
-        let resolved_output = replacement.as_deref().ok();
-        let (mut paths, resolution) = settings.removed_paths(false, resolved_output);
-        let (output_paths, output_resolution) =
-            output_settings.removed_paths(false, resolved_output);
-        paths.extend(output_paths);
-        let purge = self.purge_deleted_book_settings(&paths);
-        let cleanup = incarnation
-            .map_err(anyhow::Error::from)
-            .and(saved.read_error.map_or(Ok(()), Err))
-            .and(replacement.map(|_| ()).map_err(anyhow::Error::from))
-            .and(resolution)
-            .and(output_resolution)
-            .and(purge);
-
-        self.cleanup_deleted_path(current, false, true, cx);
+        drop(_artifact_guard);
+        let mut warnings = committed
+            .cleanup_warnings
+            .iter()
+            .map(|issue| format!("Backup cleanup failed at {}. {issue}", issue.path.display()))
+            .collect::<Vec<_>>();
+        let incarnation_ok = match incarnation {
+            Ok(()) => true,
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not retire the previous book session: {error}"
+                ));
+                false
+            }
+        };
+        let settings_ok = match self
+            .model
+            .replace_book_settings_after_archive_edit(current, &output)
+        {
+            Ok(()) => true,
+            Err(error) => {
+                warnings.push(format!(
+                    "Archive updated, but book settings could not be refreshed.\n{error:#}"
+                ));
+                false
+            }
+        };
+        self.migrate_book_path_after_rebuild(current, &output, cx);
+        self.model.session.selected_path = Some(output.to_string_lossy().into_owned());
         self.model.session.save_library_fields();
         let scan = match crate::infra::fs::scanner::scan_path(&output) {
             Ok(Some(entry @ LibraryEntry::Archive(_))) => Ok(entry),
             Ok(_) => Err(anyhow::anyhow!("Rebuild output did not scan as an archive")),
             Err(error) => Err(error),
         };
-        let mut warnings = committed
-            .cleanup_warnings
-            .iter()
-            .map(|issue| format!("Backup cleanup failed at {}. {issue}", issue.path.display()))
-            .collect::<Vec<_>>();
         let scan_ok = match scan {
             Ok(rebuilt_entry) => {
                 let rebuilt_book_id = rebuilt_entry.thumb_id();
                 self.model.register_rebuilt_entry(current, rebuilt_entry);
-                if entry.thumb_id() != rebuilt_book_id
-                    && let Some(id) = entry.thumb_id()
-                {
-                    self.update_background_thumbnail_job_for(&id, cx);
-                }
                 if let Some(id) = rebuilt_book_id {
+                    self.pending_navigation_selection = Some(output.clone());
+                    self.thumbnail_store.set_force_reload(id.clone(), true);
                     self.update_background_thumbnail_job_for(&id, cx);
                 }
                 true
@@ -654,35 +718,16 @@ impl LibraryWindow {
                 false
             }
         };
-        let cleanup_ok = match cleanup {
-            Ok(()) => true,
-            Err(error) => {
-                warnings.push(format!("Could not clear old book settings. Check book settings before reopening the output.\n{error:#}"));
-                false
-            }
-        };
-        let next = (scan_ok && cleanup_ok)
-            .then(|| next_path.map(|path| self.adjacent_for_path(path)))
-            .flatten();
-        if let Some(adjacent) = &next {
-            self.model.record_book_open(&adjacent.path);
-            self.pending_navigation_selection = Some(adjacent.path.clone());
-        }
         let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
         self.status = warning.as_ref().map_or_else(
             || format!("{} entries", self.model.visible_count()),
             |warning| format!("Archive updated: {}\n{warning}", output.display()),
         );
         cx.notify();
-        let open = (scan_ok && cleanup_ok && self.app_settings.open_rebuilt_cbz_in_new_viewer)
-            .then(|| output.clone());
-        finish(
-            RebuildOutcome::Committed {
-                output,
-                next,
-                warning,
-            },
-            open,
-        )
+        finish(RebuildOutcome::Committed {
+            output,
+            reopen_allowed: scan_ok && settings_ok && incarnation_ok,
+            warning,
+        })
     }
 }

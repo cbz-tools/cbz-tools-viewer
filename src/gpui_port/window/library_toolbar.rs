@@ -9,6 +9,7 @@ pub(super) struct LibraryToolbarInput {
     pub(super) sort_order: crate::domain::sort::SortOrder,
     pub(super) left_pane_visible: bool,
     pub(super) hud_enabled: bool,
+    pub(super) view_mode: crate::domain::app_settings::LibraryViewMode,
     pub(super) viewer_open_mode: ViewerOpenMode,
     pub(super) keyword: String,
     pub(super) path_editing: bool,
@@ -82,6 +83,9 @@ impl LibraryToolbar {
             }
             crate::domain::sort::SortKey::Modified => {
                 tr(self.input.language, TextKey::SortByModified)
+            }
+            crate::domain::sort::SortKey::Extension => {
+                tr(self.input.language, TextKey::SortByExtension)
             }
             crate::domain::sort::SortKey::Size => tr(self.input.language, TextKey::SortBySize),
             crate::domain::sort::SortKey::PageCount => {
@@ -221,6 +225,10 @@ impl LibraryToolbar {
                     crate::domain::sort::SortKey::Modified,
                 ),
                 (
+                    tr(language, TextKey::SortByExtension),
+                    crate::domain::sort::SortKey::Extension,
+                ),
+                (
                     tr(language, TextKey::SortBySize),
                     crate::domain::sort::SortKey::Size,
                 ),
@@ -276,27 +284,41 @@ impl LibraryToolbar {
         );
         let hud_hint = tr(
             language,
-            if self.input.hud_enabled {
-                TextKey::DisableHud
-            } else {
-                TextKey::EnableHud
+            match self.input.view_mode {
+                crate::domain::app_settings::LibraryViewMode::CardsHudOn => {
+                    TextKey::CurrentLibraryViewHudOn
+                }
+                crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                    TextKey::CurrentLibraryViewHudOff
+                }
+                crate::domain::app_settings::LibraryViewMode::Details => {
+                    TextKey::CurrentLibraryViewDetails
+                }
             },
         );
-        let hud_button = crate::gpui_port::components::selected_button(
-            crate::gpui_port::components::toolbar_text_button(
-                Button::new("hud-mode")
-                    .label("HUD")
-                    .tooltip(hud_hint)
-                    .accessibility_label(hud_hint)
-                    .text_color(crate::gpui_port::theme::color(
-                        cx,
-                        crate::gpui_port::theme::UiColor::Foreground,
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.emit(LibraryToolbarEvent::CycleHud, cx);
-                    })),
-                44.,
+        let cycle_button = Button::new("hud-mode")
+            .tooltip(hud_hint)
+            .accessibility_label(hud_hint)
+            .text_color(crate::gpui_port::theme::color(
+                cx,
+                crate::gpui_port::theme::UiColor::Foreground,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.emit(LibraryToolbarEvent::CycleHud, cx);
+            }));
+        let cycle_button = match self.input.view_mode {
+            crate::domain::app_settings::LibraryViewMode::Details => cycle_button.icon(
+                Icon::new(AssetIconName::Menu)
+                    .size(px(crate::gpui_port::components::TOOLBAR_ICON_SIZE)),
             ),
+            crate::domain::app_settings::LibraryViewMode::CardsHudOn
+            | crate::domain::app_settings::LibraryViewMode::CardsHudOff => {
+                cycle_button.label("HUD")
+            }
+        };
+        let cycle_button = crate::gpui_port::components::toolbar_text_button(cycle_button, 44.);
+        let hud_button = crate::gpui_port::components::selected_button(
+            cycle_button,
             self.input.hud_enabled,
             false,
             cx,
@@ -860,7 +882,8 @@ pub(super) fn library_toolbar_input_for_state(
         sort_key: model.sort_key.clone(),
         sort_order: model.sort_order,
         left_pane_visible: model.session.left_pane_visible,
-        hud_enabled: app_settings.library_hud_mode == LibraryHudMode::On,
+        hud_enabled: app_settings.library_view_mode.hud_enabled(),
+        view_mode: app_settings.library_view_mode,
         viewer_open_mode: app_settings.viewer_open_mode,
         keyword: model.keyword.clone(),
         path_editing,

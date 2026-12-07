@@ -315,18 +315,25 @@ impl ViewerWindow {
                 }
             }
             LibraryToViewer::RebuildFinished { outcome, .. } => match outcome {
-                RebuildOutcome::OriginalIntact { message } => self.fail_page_range_delete(
-                    format!("Archive rebuild stopped before completion.\n{message}"),
-                    cx,
-                ),
+                RebuildOutcome::OriginalIntact { message } => self
+                    .resume_page_range_delete_after_failure(
+                        format!("Archive rebuild stopped before completion.\n{message}"),
+                        cx,
+                    ),
                 RebuildOutcome::InspectDisk { message } => {
                     self.freeze_page_range_rebuild(message, cx)
                 }
                 RebuildOutcome::Committed {
                     output,
-                    next,
+                    reopen_allowed,
                     warning,
                 } => {
+                    let reopen_page = self.delete_dialog.as_ref().and_then(|dialog| match &dialog
+                        .kind
+                    {
+                        ViewerDeleteKind::Range { reopen_page, .. } => Some(*reopen_page),
+                        ViewerDeleteKind::Book => None,
+                    });
                     self.dismiss_delete_dialog(cx);
                     self.clear_delete_range_selection(cx);
                     self.discard_reading_session_notification();
@@ -335,34 +342,34 @@ impl ViewerWindow {
                             .invalidate_document(&doc.path, doc.open_book.source());
                     }
                     self.retire_deleted_document();
-                    let stays_empty = next.is_none();
-                    if let Some(adjacent) = next {
-                        self.set_current_favorite_state_for_path(
-                            &adjacent.path,
-                            adjacent.book_state.favorite_state,
-                        );
-                        self.initial_book_state = None;
-                        self.begin_explicit_book_change();
-                        self.open_with_navigation_context(
-                            adjacent.path,
-                            adjacent.book_state.start_page.map(|page| page as u32),
-                            false,
-                            None,
-                            Some(output.clone()),
+
+                    let Some(reopen_page) = reopen_page.filter(|_| reopen_allowed) else {
+                        let reason = warning.unwrap_or_else(|| {
+                            "The archive was updated, but this Viewer could not reopen it.".into()
+                        });
+                        let message = format!("Archive updated: {}\n{reason}", output.display());
+                        self.open_error = Some(message.clone());
+                        self.show_error_feedback(message, cx);
+                        cx.notify();
+                        return;
+                    };
+
+                    self.set_current_favorite_state_for_path(&output, self.favorite_state);
+                    self.initial_book_state = None;
+                    self.begin_explicit_book_change();
+                    self.open_with_navigation_context(
+                        output.clone(),
+                        Some(reopen_page),
+                        false,
+                        None,
+                        Some(output.clone()),
+                        cx,
+                    );
+                    if let Some(warning) = warning {
+                        self.show_error_feedback(
+                            format!("Archive updated: {}\n{warning}", output.display()),
                             cx,
                         );
-                    } else if warning.is_none() {
-                        let handle = self.window_handle;
-                        let _ = cx.update_window(handle, |_, window, app| {
-                            crate::platform::close_window(window, app)
-                        });
-                    }
-                    if let Some(warning) = warning {
-                        let message = format!("Archive updated: {}\n{warning}", output.display());
-                        if stays_empty {
-                            self.open_error = Some(message.clone());
-                        }
-                        self.show_error_feedback(message, cx);
                     }
                     cx.notify();
                 }
@@ -435,11 +442,28 @@ impl ViewerWindow {
                 match request_kind {
                     PendingViewerRequest::RebuildPages { source, .. } => match code {
                         IpcErrorCode::FileNotFound | IpcErrorCode::InvalidRequest => {
-                            self.fail_page_range_delete(format!(
-                                "{}\n{}",
-                                tr(self.app_settings.ui_language, TextKey::BookSourceChanged),
-                                source.display(),
-                            ), cx);
+                            self.resume_page_range_delete_after_failure(
+                                format!(
+                                    "{}\n{}",
+                                    tr(self.app_settings.ui_language, TextKey::BookSourceChanged),
+                                    source.display(),
+                                ),
+                                cx,
+                            );
+                        }
+                        IpcErrorCode::BookOpenInViewer | IpcErrorCode::BookAccessBusy => {
+                            let key = match code {
+                                IpcErrorCode::BookOpenInViewer => TextKey::BookOpenInViewer,
+                                _ => TextKey::BookAccessBusy,
+                            };
+                            self.resume_page_range_delete_after_failure(
+                                format!(
+                                    "{}\n{}",
+                                    tr(self.app_settings.ui_language, key),
+                                    source.display(),
+                                ),
+                                cx,
+                            );
                         }
                         _ => self.freeze_page_range_rebuild(format!(
                             "Rebuild result is unconfirmed. Check the archive in Library before reopening.\n{}",

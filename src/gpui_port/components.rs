@@ -223,35 +223,39 @@ pub(crate) fn dialog_body(cx: &App) -> Div {
 }
 
 pub(crate) fn dialog_action_row<const N: usize>(actions: [FocusHandle; N]) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .capture_key_down(move |event, window, cx| {
-            if event.keystroke.modifiers != Default::default() {
-                return;
-            }
-            let right = match event.keystroke.key.as_str() {
-                "left" => false,
-                "right" => true,
-                _ => return,
-            };
-            let Some(index) = actions.iter().position(|action| action.is_focused(window)) else {
-                return;
-            };
-            let next = if right {
-                actions.get(index + 1)
-            } else {
-                index
-                    .checked_sub(1)
-                    .and_then(|previous| actions.get(previous))
-            };
-            if let Some(next) = next {
-                window.focus(next, cx);
-            }
-            window.prevent_default();
-            cx.stop_propagation();
-        })
+    dialog_action_row_with_layout(actions, div().flex().flex_wrap().gap(px(8.)))
+}
+
+pub(crate) fn centered_dialog_action_row<const N: usize>(actions: [FocusHandle; N]) -> Div {
+    dialog_action_row_with_layout(actions, dialog_actions().flex_wrap().mt_0())
+}
+
+fn dialog_action_row_with_layout<const N: usize>(actions: [FocusHandle; N], row: Div) -> Div {
+    row.capture_key_down(move |event, window, cx| {
+        if event.keystroke.modifiers != Default::default() {
+            return;
+        }
+        let right = match event.keystroke.key.as_str() {
+            "left" => false,
+            "right" => true,
+            _ => return,
+        };
+        let Some(index) = actions.iter().position(|action| action.is_focused(window)) else {
+            return;
+        };
+        let next = if right {
+            actions.get(index + 1)
+        } else {
+            index
+                .checked_sub(1)
+                .and_then(|previous| actions.get(previous))
+        };
+        if let Some(next) = next {
+            window.focus(next, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    })
 }
 
 pub(crate) fn sized_dialog_button(button: Button, width: f32) -> Button {
