@@ -17,6 +17,8 @@
 
 静止WebPの特徴判定・BGRAデコードとThumbnail WebPのquality 80エンコードは、Viewer直接依存の`libwebp-sys 0.14.4`が提供するlibwebp 1.6.0を使う。`webp-anim`も同じ`libwebp-sys 0.14.4`を使い、WebPのネイティブ実装を一つにそろえる。圧縮キャッシュ形式とアニメーション用BGRA decoder APIは維持する。
 
+JPEG XLはPure Rustの`jxl 0.8.0`で静止画をデコードする。JPEG XL専用Workerは設けず既存Worker内で逐次処理し、BGRA8・straight alphaで既存の画質別resizeとcacheへ渡す。BasicInfoで検証した寸法から原寸BGRA展開量をchecked arithmeticで求め、256 MiBを超える入力は割り当て前に拒否する。128 MiBを超える展開だけが共有permitを取り、permitを保持して復号・resizeする。通常ページのWorker間並行性は制限しない。Originalの128 MiB最終出力上限は、この原寸展開予算とは別に適用する。JPEG XLアニメーションは対象外。
+
 ---
 
 ## 目的と対象
@@ -89,6 +91,7 @@ GPUI RenderImage（BGRA8、追加のR/B交換なし）
 | WebPアニメ | `webp_anim::BgraAnimationDecoder` の `BgraAnimationFrame::bgra` を使用 | 合成済みフルキャンバス、duration、loop、reset |
 | GIF（静止・アニメ） | `zengif` のcomposited RGBA画素をBGRA順で最終bufferへ生成 | 合成フレーム、alpha、duration、再生 |
 | 静止PNG | Speed／Balancedで適用可能な場合は `png` 行デコードからhalf-size BGRAを直接生成。それ以外は `image` 0.25系でRGBA8化して境界で1回変換 | 画質別target・Orientation・alpha・事前縮小条件 |
+| JPEG XL静止画 | Pure Rust `jxl 0.8.0` のBGRA8出力。デフォルトOrientationを適用した寸法・画素を受け取る | straight alpha、グレー、single-frame。既存4画質のresize・キャッシュ。内部parallel runnerなし。出力ICC profileはGPUIへ伝播しない |
 | APNG | `image` 0.25系のPNG animation decoderからフレームを取得し、RGBA出力を境界でBGRA8へ変換 | 合成フレーム、再生、delay、Orientation。静止PNGの行単位事前縮小は適用しない |
 | AVIF / BMP / TIFF等 | `image` のデコード経路からBGRA8へ正規化 | 対応形式・画質・失敗条件 |
 | 動画サムネイル / Preview | `ff-sys` RAIIで demux / decode し、採用フレームだけを GPU→CPU 転送後、`libswscale` でBGRA変換・縮小する共通動画フレーム取得モジュール | 5%代表フレーム、Preview時刻・Scrub・Worker制御。Seek/Decodeのフレーム数・packet数・経過時間上限とgeneration/session中断を適用 |
@@ -125,6 +128,10 @@ Orientation画素方式以外は現行入力別のdecode・JPEG DCT縮小・Orie
 Viewerの静止画はSpeed、Balanced、Quality、Originalを選択できる。SpeedはBilinear、BalancedとQualityはLanczos3で最終縮小し、Originalは必要時のみLanczos3で縮小する。JPEGのSpeed／Balancedは元画像の長辺と生成target長辺を比較し、ガードなしでtargetを下回らない1/8、1/4、1/2、1の最小縮小率でデコードする。Quality／Originalは原寸デコードする。CMYK/YCCKはWIC、ロスレスJPEGは原寸デコードを維持する。幅targetのサムネイル等は従来の論理幅とガードによる縮小判定を使用する。
 
 JPEG以外の静止画はSpeed／Balancedで安全な場合に2×2平均の事前縮小を最大1回行い、Quality／Originalは事前縮小しない。Speedの通常JPEGと静止PNGは、論理元画像の長辺がFull Equivalent基準幅以上の場合、生成長辺を要求targetとFull EquivalentのHalf相当（切り上げ）の小さい方に制限する。それ以外は要求targetを維持する。Full／Halfの要求と生成寸法は別に扱い、基準幅はデコード条件と適合性判定に渡す。元画像は拡大しない。Originalは128MiBとGPU安全上限に収める。最終寸法に到達済みならリサイズしない。
+
+JPEG XLは全画質モードで原寸BGRA8へデコードしてから既存の静止ラスターresize policyを使う。Speedは既存の大画像条件でtargetをHalf相当に制限し、Speed／Balancedで最終寸法を下回らない場合のみ2×2平均の事前縮小を最大1回行う。Speedの最終filterはBilinear、Balanced／Quality／OriginalはLanczos3。Qualityは事前縮小せずFull相当targetへ直接縮小する。OriginalはGPU寸法上限または128 MiBの最終BGRA上限にかかる場合だけ縮小する。サムネイルは従来のサムネイル幅設定を使い、Viewerの画質設定から独立する。`high_precision`は全モードでOFFとする。
+
+JPEG XL decoderの出力は、JPEG XL内の色表現に従ったprofile値であり、GPUIの表示経路はICC profileを保持・変換しない。XYB入力はdecoderの出力profile方針に従いsRGBへ出力される場合がある一方、非XYBのICC入力ではprofileに関連付いた数値がBGRA8として渡る。したがって非sRGB ICC画像の表示色が正しく管理される保証はなく、この変更はICCからsRGBへの一律変換を追加しない。既存GPUI経路の色管理範囲を超えるICC伝播・表示変換は別課題とする。
 
 静止PNGのViewer経路はSpeed／Balancedで `decode_png_half_rows()` を試し、それ以外の画質ではこの専用経路へ入らない。専用経路は、既存の2×2平均1/2事前縮小が成立し、入力が8bit・非インターレース・偶数寸法・Orientation Normalの場合に限り適用する。IHDRのGrayscale、RGB、Indexed、GrayscaleAlpha、RGBA（color type 0/2/3/4/6）を `png::Transformations::EXPAND` で展開し、展開後の出力が8bit Grayscale／GrayscaleAlpha／RGB／RGBAのいずれかである場合に処理する。IndexedとtRNSは展開後の実際の出力形式に従い、未対応の出力レイアウトは通常経路へ戻す。
 

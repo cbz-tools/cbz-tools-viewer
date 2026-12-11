@@ -124,6 +124,7 @@ PC の CPU / RAM / VRAM に基づいて、先読み、キャッシュ、サム�
 * PNG（静止画 / APNG）
 * WebP（静止画 / アニメーション）
 * AVIF（.avif / .avifs）
+* JPEG XL（静止画のみ、`.jxl`）
 * BMP
 * TIFF
 * GIF（静止画 / アニメーション）

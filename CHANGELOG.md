@@ -2,6 +2,12 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.5] - 2026-12-11
+
+### Added
+
+- Added support for viewing static JPEG XL (`.jxl`) images, including in image-based EPUB books.
+
 ## [0.6.4] - 2026-12-07
 
 ### Added

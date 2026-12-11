@@ -26,6 +26,7 @@ pub enum PageFormat {
     Bmp,
     Tiff,
     Gif,
+    Jxl,
 }
 
 pub type PageImageFormat = PageFormat;
@@ -288,6 +289,7 @@ fn page_format_to_u8(format: PageFormat) -> u8 {
         PageFormat::Bmp => 5,
         PageFormat::Tiff => 6,
         PageFormat::Gif => 7,
+        PageFormat::Jxl => 8,
     }
 }
 
@@ -300,6 +302,7 @@ fn page_format_from_u8(value: u8) -> Option<PageFormat> {
         5 => Some(PageFormat::Bmp),
         6 => Some(PageFormat::Tiff),
         7 => Some(PageFormat::Gif),
+        8 => Some(PageFormat::Jxl),
         _ => None,
     }
 }

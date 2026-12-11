@@ -2,7 +2,7 @@ use std::path::Path;
 
 const SUPPORTED_ARCHIVE_EXTENSIONS: &[&str] = &["cbz", "zip", "rar", "cbr", "epub"];
 const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "avif", "avifs", "bmp", "tif", "tiff",
+    "jpg", "jpeg", "png", "webp", "gif", "avif", "avifs", "bmp", "tif", "tiff", "jxl",
 ];
 
 pub fn is_supported_archive_path(path: &Path) -> bool {

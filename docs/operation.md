@@ -426,6 +426,7 @@ The window title shows the file name of the current book.
 * PNG (static / APNG, .png)
 * WebP (static / animated)
 * AVIF (.avif / .avifs)
+* JPEG XL (static only, `.jxl`)
 * BMP
 * TIFF
 * GIF (static / animated)

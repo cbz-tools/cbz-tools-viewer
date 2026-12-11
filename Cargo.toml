@@ -15,7 +15,7 @@ members = ["launcher"]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 authors = []
 description = "High-performance CBZ/ZIP/RAR manga viewer"
@@ -70,6 +70,7 @@ rars              = { version = "=0.13.2", optional = true, default-features = f
 
 # --- 画像 (§11, §8) ---
 image             = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
+jxl               = "=0.8.0" # Pure Rust JPEG XL decoder (jxl-rs)
 zengif            = { version = "0.7", default-features = false, features = ["std"] }
 libwebp-sys       = "=0.14.4" # Bundled libwebp 1.6.0 BGRA decode/encode API shared with webp-anim.
 webp-anim         = "=0.1.3"

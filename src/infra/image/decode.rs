@@ -4,8 +4,12 @@
 //! - format ごとに decode 経路を分ける
 //! - viewer 向け経路では `display_w` と `max_tex_side` を反映する
 
-use std::io::Cursor;
 use std::time::Instant;
+use std::{
+    io::Cursor,
+    panic::AssertUnwindSafe,
+    sync::{Mutex, MutexGuard},
+};
 
 use anyhow::{Context, Result};
 pub use webp_anim::is_animated_webp_fast;
@@ -27,6 +31,14 @@ pub(crate) const DEFAULT_MAX_TEXTURE_SIDE: u32 = 8192;
 const STATIC_FRAME_DELAY_MS: u32 = 0;
 const FALLBACK_FRAME_DELAY_MS: u32 = 100;
 const MIN_ANIMATION_DELAY_MS: u32 = 20;
+/// The full-resolution BGRA decode buffer is bounded independently of the
+/// Viewer Original output cap. 256 MiB admits common oversized pages while
+/// keeping malformed dimensions from triggering unbounded allocations.
+const MAX_JXL_DECODE_BYTES: usize = 256 * 1024 * 1024;
+/// Serialize only decodes whose validated BGRA output exceeds 128 MiB. Ordinary
+/// JXL pages stay independent and retain the existing Worker scheduling.
+const LARGE_JXL_DECODE_BYTES: usize = 128 * 1024 * 1024;
+static LARGE_JXL_DECODE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct DecodedImage {
@@ -333,6 +345,7 @@ pub fn decode(data: &[u8], hint: ImageFormatHint) -> Result<DecodedImage> {
         ImageFormatHint::Gif => decode_gif_first_frame(data),
         ImageFormatHint::WebP => decode_webp(data),
         ImageFormatHint::Avif => decode_avif_static(data),
+        ImageFormatHint::Jxl => decode_jxl_static(data),
         _ => decode_generic(data),
     }
 }
@@ -353,12 +366,16 @@ pub fn decode_for_thumb(
     if matches!(fmt, ImageFormatHint::Jpeg) {
         return decode_jpeg_for_target(data, target_width, &ViewerQuality::Balanced);
     }
+    if matches!(fmt, ImageFormatHint::Jxl) {
+        return with_decoded_jxl(data, |decoded| resize_to_width(decoded, target_width));
+    }
 
     // 非 JPEG → 通常デコード（target_width は resize_to_width に委ねる）
     let _ = target_width;
     match fmt {
         ImageFormatHint::Jpeg => decode_jpeg(data),
         ImageFormatHint::Png => decode_png_static(data),
+        ImageFormatHint::Jxl => decode_jxl_static(data),
         ImageFormatHint::Avif => decode_avif_static(data),
         ImageFormatHint::Gif => decode_gif_first_frame(data),
         ImageFormatHint::WebP => decode_webp_first_frame(data),
@@ -942,6 +959,9 @@ pub fn decode_for_viewer_frames(
             }
         }
         ImageFormatHint::Avif => decode_avif_for_viewer(data, target, cap, quality),
+        ImageFormatHint::Jxl => {
+            decode_jxl_for_viewer(data, target, cap, quality, full_equivalent_w)
+        }
         ImageFormatHint::Png => {
             if is_apng(data).unwrap_or(false) {
                 decode_animated_for_viewer_frames(data, fmt, target)
@@ -959,6 +979,181 @@ pub fn decode_for_viewer_frames(
         }
         _ => decode_generic_for_viewer(data, fmt, target, cap, quality),
     }
+}
+
+fn lock_large_jxl_decode() -> MutexGuard<'static, ()> {
+    LARGE_JXL_DECODE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn decode_jxl_static(data: &[u8]) -> Result<DecodedImage> {
+    with_decoded_jxl(data, Ok)
+}
+
+/// Decode JXL on the existing Worker with no internal parallel runner. The
+/// panic boundary keeps corrupt inputs on the normal image-error path. Only
+/// large validated outputs hold the scoped memory permit through resize.
+fn with_decoded_jxl<T>(data: &[u8], finish: impl FnOnce(DecodedImage) -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let prepared = prepare_jxl_decoder(data)?;
+        let _large_decode_guard =
+            (prepared.byte_len > LARGE_JXL_DECODE_BYTES).then(lock_large_jxl_decode);
+        let decoded = decode_prepared_jxl(prepared)?;
+        finish(decoded)
+    }))
+    .map_err(|_| anyhow::anyhow!("JPEG XL decoder panicked on malformed input"))?
+}
+
+struct PreparedJxlDecoder<'a> {
+    decoder: jxl::api::JxlDecoder,
+    input: &'a [u8],
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    byte_len: usize,
+    extra_channel_count: usize,
+}
+
+fn prepare_jxl_decoder(data: &[u8]) -> Result<PreparedJxlDecoder<'_>> {
+    use jxl::api::{AlphaMode, Event, JxlDecoder, JxlDecoderOptions};
+
+    let mut options = JxlDecoderOptions::default();
+    options.high_precision = false;
+    options.alpha_mode = AlphaMode::Unpremultiplied;
+    options.sample_limit = Some(MAX_JXL_DECODE_BYTES);
+    let mut decoder = JxlDecoder::new(options);
+    let mut input = data;
+
+    match decoder
+        .process(&mut input, None, None)
+        .context("JPEG XL header decode")?
+    {
+        Event::BasicInfo => {}
+        Event::NeedMoreInput { .. } => anyhow::bail!("JPEG XL header is truncated"),
+        Event::Complete => anyhow::bail!("JPEG XL image has no static frame"),
+        Event::FrameHeader | Event::FrameComplete { .. } => {
+            anyhow::bail!("JPEG XL frame started before basic info")
+        }
+    }
+
+    let info = decoder
+        .basic_info()
+        .context("JPEG XL basic image information is missing")?;
+    anyhow::ensure!(
+        info.animation.is_none(),
+        "animated JPEG XL is not supported"
+    );
+    let (width, height) = info.size;
+    let width_u32 = u32::try_from(width).context("JPEG XL width exceeds u32")?;
+    let height_u32 = u32::try_from(height).context("JPEG XL height exceeds u32")?;
+    anyhow::ensure!(
+        width_u32 > 0 && height_u32 > 0,
+        "JPEG XL has zero dimensions"
+    );
+    let row_bytes = width.checked_mul(4).context("JPEG XL row size overflow")?;
+    let byte_len = row_bytes
+        .checked_mul(height)
+        .context("JPEG XL BGRA output size overflow")?;
+    anyhow::ensure!(
+        byte_len <= MAX_JXL_DECODE_BYTES,
+        "JPEG XL full-resolution BGRA output exceeds the 256 MiB decode budget"
+    );
+    let extra_channel_count = info.extra_channels.len();
+    Ok(PreparedJxlDecoder {
+        decoder,
+        input,
+        width: width_u32,
+        height: height_u32,
+        row_bytes,
+        byte_len,
+        extra_channel_count,
+    })
+}
+
+fn decode_prepared_jxl(mut prepared: PreparedJxlDecoder<'_>) -> Result<DecodedImage> {
+    use jxl::api::{Event, JxlColorType, JxlDataFormat, JxlOutputBuffer, JxlPixelFormat};
+
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(prepared.byte_len)
+        .context("reserve JPEG XL BGRA output")?;
+    pixels.resize(prepared.byte_len, 0);
+    let pixel_format = JxlPixelFormat {
+        color_type: JxlColorType::Bgra,
+        color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
+        extra_channel_format: vec![None; prepared.extra_channel_count],
+    };
+    prepared
+        .decoder
+        .set_pixel_format(pixel_format)
+        .context("configure JPEG XL BGRA8 output")?;
+
+    let mut frame_header_seen = false;
+    loop {
+        let event = if frame_header_seen {
+            let output =
+                JxlOutputBuffer::new(&mut pixels, prepared.height as usize, prepared.row_bytes);
+            let mut buffers = [output];
+            prepared
+                .decoder
+                .process(&mut prepared.input, Some(&mut buffers), None)
+        } else {
+            prepared.decoder.process(&mut prepared.input, None, None)
+        }
+        .context("JPEG XL frame decode")?;
+
+        match event {
+            Event::FrameHeader => {
+                anyhow::ensure!(!frame_header_seen, "JPEG XL has multiple visible frames");
+                frame_header_seen = true;
+            }
+            Event::FrameComplete { has_more_frames } => {
+                anyhow::ensure!(
+                    frame_header_seen,
+                    "JPEG XL frame completed without a header"
+                );
+                anyhow::ensure!(!has_more_frames, "animated JPEG XL is not supported");
+                break;
+            }
+            Event::NeedMoreInput { .. } => anyhow::bail!("JPEG XL frame data is truncated"),
+            Event::Complete => anyhow::bail!("JPEG XL image ended before its frame completed"),
+            Event::BasicInfo => anyhow::bail!("JPEG XL emitted basic info more than once"),
+        }
+    }
+
+    Ok(DecodedImage {
+        width: prepared.width,
+        height: prepared.height,
+        pixels: Bgra8Pixels::from_bgra(pixels).map_err(anyhow::Error::msg)?,
+    })
+}
+
+fn decode_jxl_for_viewer(
+    data: &[u8],
+    target: u32,
+    cap: u32,
+    quality: ViewerQuality,
+    full_equivalent_w: u32,
+) -> Result<ViewerFrames> {
+    with_decoded_jxl(data, |decoded| {
+        let orig_w = decoded.width;
+        let orig_h = decoded.height;
+        let target = if quality == ViewerQuality::Speed {
+            speed_target_side(target, full_equivalent_w, orig_w.max(orig_h))
+        } else {
+            target
+        };
+        let image = apply_static_raster_quality_for_viewer(decoded, target, cap, &quality)?.image;
+        Ok(ViewerFrames {
+            orig_w,
+            orig_h,
+            frames: vec![FrameData {
+                image,
+                delay_ms: STATIC_FRAME_DELAY_MS,
+            }],
+        })
+    })
 }
 
 fn speed_target_side(target: u32, full_equivalent_w: u32, source_long_side: u32) -> u32 {

@@ -20,7 +20,8 @@ use std::io::Read as _;
 
 use crate::domain::page_map::PageImageFormat;
 use crate::infra::image::page_map::{
-    JpegMetadataProbe, MetadataProbeResult, probe_png_metadata, probe_webp_metadata,
+    JpegMetadataProbe, JxlMetadataProbe, MetadataProbeResult, probe_png_metadata,
+    probe_webp_metadata,
 };
 use crate::util::{archive_path::is_supported_image_name, natural_sort};
 
@@ -499,6 +500,45 @@ fn read_page_map_metadata_stored(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPage
                 )),
             }
         }
+        Some(PageImageFormat::Jxl) => {
+            let mut probe = JxlMetadataProbe::new();
+            let mut consumed = 0usize;
+            while consumed < raw.len().min(LIMIT) {
+                let end = (consumed + 4096).min(raw.len()).min(LIMIT);
+                match probe.feed(&raw[consumed..end])? {
+                    MetadataProbeResult::Done {
+                        format,
+                        width,
+                        height,
+                        bytes_touched,
+                    } => {
+                        return Ok(ZipPageMapReadOutcome::Ready(ZipPageMapMetadataRead {
+                            format,
+                            width,
+                            height,
+                            used_lightweight: true,
+                            compressed_bytes_touched: bytes_touched,
+                            uncompressed_bytes_produced: bytes_touched,
+                        }));
+                    }
+                    MetadataProbeResult::NeedMore => consumed = end,
+                    MetadataProbeResult::Invalid => {
+                        return Ok(ZipPageMapReadOutcome::Failed(
+                            ZipPageMapIssueReason::InvalidHeader,
+                        ));
+                    }
+                }
+            }
+            if raw.len() >= LIMIT {
+                Ok(ZipPageMapReadOutcome::SlowRequired(
+                    ZipPageMapSlowReason::HeaderLimit,
+                ))
+            } else {
+                Ok(ZipPageMapReadOutcome::Failed(
+                    ZipPageMapIssueReason::InvalidHeader,
+                ))
+            }
+        }
         Some(_) => Ok(ZipPageMapReadOutcome::SlowRequired(
             ZipPageMapSlowReason::UnsupportedLightweightFormat,
         )),
@@ -515,6 +555,7 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
     let mut source = CountingRead::new(std::io::Cursor::new(raw));
     let mut decoder = DeflateDecoder::new(&mut source);
     let mut decoded = Vec::new();
+    let mut uncompressed_bytes_read = 0usize;
     let mut buf = [0u8; CHUNK_SIZE];
 
     let mut jpeg_probe = JpegMetadataProbe::new();
@@ -530,18 +571,23 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
         page_map_format_for_name(&entry.name),
         Some(PageImageFormat::WebP)
     );
-    if !is_jpeg && !is_png && !is_webp {
+    let is_jxl = matches!(
+        page_map_format_for_name(&entry.name),
+        Some(PageImageFormat::Jxl)
+    );
+    let mut jxl_probe = None;
+    if !is_jpeg && !is_png && !is_webp && !is_jxl {
         return Ok(ZipPageMapReadOutcome::SlowRequired(
             ZipPageMapSlowReason::UnsupportedLightweightFormat,
         ));
     }
 
     loop {
-        let request_len = if is_webp && decoded.is_empty() {
+        let request_len = if is_webp && uncompressed_bytes_read == 0 {
             32
         } else {
             buf.len()
-                .min(MAX_HEADER_BYTES.saturating_sub(decoded.len()))
+                .min(MAX_HEADER_BYTES.saturating_sub(uncompressed_bytes_read))
         };
         let read_len = decoder
             .read(&mut buf[..request_len])
@@ -552,12 +598,19 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
                     ZipPageMapSlowReason::UnsupportedLightweightFormat,
                 ));
             }
-            return Ok(ZipPageMapReadOutcome::Failed(
-                ZipPageMapIssueReason::DeflateError,
-            ));
+            return Ok(ZipPageMapReadOutcome::Failed(if is_jxl {
+                ZipPageMapIssueReason::InvalidHeader
+            } else {
+                ZipPageMapIssueReason::DeflateError
+            }));
         }
-        decoded.extend_from_slice(&buf[..read_len]);
-        if decoded.len() >= MAX_HEADER_BYTES {
+        uncompressed_bytes_read = uncompressed_bytes_read
+            .checked_add(read_len)
+            .context("deflate header length overflow")?;
+        if !is_jxl {
+            decoded.extend_from_slice(&buf[..read_len]);
+        }
+        if uncompressed_bytes_read >= MAX_HEADER_BYTES && !is_jxl {
             return Ok(ZipPageMapReadOutcome::SlowRequired(
                 ZipPageMapSlowReason::HeaderLimit,
             ));
@@ -565,6 +618,10 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
 
         let probe_result = if is_webp {
             probe_webp_metadata(&decoded)
+        } else if is_jxl {
+            jxl_probe
+                .get_or_insert_with(JxlMetadataProbe::new)
+                .feed(&buf[..read_len])?
         } else if is_jpeg {
             jpeg_probe.feed(&decoded)?
         } else {
@@ -573,7 +630,7 @@ fn read_page_map_metadata_deflate(entry: &ZipEntry, raw: &[u8]) -> Result<ZipPag
 
         match probe_result {
             MetadataProbeResult::NeedMore => {
-                if decoded.len() >= MAX_HEADER_BYTES {
+                if uncompressed_bytes_read >= MAX_HEADER_BYTES {
                     return Ok(ZipPageMapReadOutcome::SlowRequired(
                         ZipPageMapSlowReason::HeaderLimit,
                     ));

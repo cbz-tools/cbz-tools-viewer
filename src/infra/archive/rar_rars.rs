@@ -862,9 +862,13 @@ fn page_map_fast_status_for_page_format(
 
     match format {
         PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP => None,
-        PageFormat::Avif | PageFormat::Bmp | PageFormat::Tiff | PageFormat::Gif => Some(
-            RarPageMapFastStatus::RequiresComplete(RarPageMapFastSlowReason::UnsupportedPage),
-        ),
+        PageFormat::Avif
+        | PageFormat::Bmp
+        | PageFormat::Tiff
+        | PageFormat::Gif
+        | PageFormat::Jxl => Some(RarPageMapFastStatus::RequiresComplete(
+            RarPageMapFastSlowReason::UnsupportedPage,
+        )),
     }
 }
 

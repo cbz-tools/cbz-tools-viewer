@@ -47,15 +47,17 @@ FASTは、全ページのdescriptorを軽量metadata取得経路で確定する�
 | RequiresComplete / SlowRequired | FASTで確定できない。部分結果は使用せず、SLOWを許可する呼び出し元で補完する。 |
 | Failed | 構造・読み取り・metadata取得等の失敗。部分結果は使用しない。 |
 
-FASTの対象はJPEG、PNG、WebPとする。AVIF、BMP、TIFF、GIF等は通常metadata取得を利用する。表示対応形式とFAST対応形式は区別する。
+FASTの対象はJPEG、PNG、WebP、静止JPEG XLとする。AVIF、BMP、TIFF、GIF等は通常metadata取得を利用する。表示対応形式とFAST対応形式は区別する。
 
 ## 形式別の生成契約
 
 ZIP / CBZは中央ディレクトリから対象entryを取得する。Storedでは必要範囲を直接参照し、Deflateでは必要なmetadataが確定するまで順次展開する。軽量読み取りには1 MiBの上限を設ける。JPEGのヘッダー上限超過またはInvalidHeaderでは、そのentryだけを全量取得して通常metadata解析へfallbackできる。全ページが確定すればReadyとなる。
 
+JPEG XLは裸のcodestreamとcontainerの両方を`jxl 0.8.0`の段階的なBasicInfo解析で扱う。ZIP / CBZのStoredでは4 KiB単位でヘッダーをprobeし、Deflateでは既存のchunk展開からprobeへ順次渡す。decoder既定のOrientation調整後の寸法が確定した時点で止め、画素デコードへ進まない。BasicInfoが1 MiB以内に確定しない場合はHeaderLimit、途中で終わった破損ヘッダーはInvalidHeaderとし、部分Page MapをReadyにしない。Animated JPEG XLはこのFAST・表示範囲から除外する。
+
 WebPはRIFFのVP8 / VP8L / VP8Xから寸法を取得する。VP8XはCanvas寸法を使い、EXIFフラグがある場合はEXIFチャンクを調べてOrientationを反映する。ZIPのWebP probeでInvalid、NeedMore、上限超過となった場合は本単位のSLOWへ委譲する。ZIP構造・ローカルヘッダー・Deflate読み取りの失敗をprobeのfallback理由で隠さない。
 
-FolderBookとEPUB画像本はReaderの読書順で画像データを取得し、JPEGにはTurboJPEGのヘッダー解析、PNG / WebPには軽量probeを使用する。全ページを確定できなければRequiresCompleteとなる。SLOWは画像の実体に基づき形式・寸法を判定する。
+FolderBookはReaderの読書順で画像データを取得し、JPEGにはTurboJPEGのヘッダー解析、PNG / WebP / JPEG XLには軽量probeを使用する。全ページを確定できなければRequiresCompleteとなる。EPUBは別の対応一覧に従い、JPEG / PNG / GIF / WebP / 静止JPEG XLを画像本として扱う。SLOWは画像の実体に基づき形式・寸法を判定する。
 
 RAR / CBR のFAST生成はLibraryに限定する。非solid・非暗号化・単一volumeでは、stored画像をmemberの先頭から直接読み、圧縮RAR5 family画像はstreaming readerでJPEG / PNG / WebPの論理寸法が確定した時点でreaderを破棄する。圧縮RAR4、暗号化・solid・multipart、FAST対象外画像、1 MiB上限内に確定できない画像は本単位でRequiresCompleteとし、部分descriptorを捨てて既存SLOWへ委譲する。streaming readerはbuffered decode limitを0、decode workerを0、thread数を1にし、dictionaryを64 MiB、reader workspaceを72 MiBに制限する。rars 0.13.2はRAR5とRAR7を同じ`Rar50Plus` familyとして公開し、正確なarchive versionを識別するAPIを持たないため、圧縮FASTはこのfamilyを対象にする。RAR7を除外するにはrars側のversion APIが必要である。
 

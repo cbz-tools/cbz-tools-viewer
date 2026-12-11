@@ -5,12 +5,19 @@ pub enum ImageFormatHint {
     WebP,
     Gif,
     Avif,
+    Jxl,
     Unknown,
 }
 
 impl ImageFormatHint {
     /// magic number から形式判定（先頭 12 バイト）
     pub fn from_magic(buf: &[u8]) -> Self {
+        if matches!(
+            jxl::api::check_signature(buf),
+            jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container
+        ) {
+            return Self::Jxl;
+        }
         match buf {
             [0xFF, 0xD8, 0xFF, ..] => Self::Jpeg,
             [0x89, b'P', b'N', b'G', ..] => Self::Png,

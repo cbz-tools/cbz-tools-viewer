@@ -124,6 +124,7 @@ Image-based EPUB books are supported. Text EPUB, reflow and CSS-based layouts, D
 * PNG (static / APNG)
 * WebP (static / animated)
 * AVIF (.avif / .avifs)
+* JPEG XL (static only, `.jxl`)
 * BMP
 * TIFF
 * GIF (static / animated)

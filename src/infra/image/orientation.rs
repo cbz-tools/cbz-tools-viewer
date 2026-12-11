@@ -212,9 +212,10 @@ pub fn for_page_format(data: &[u8], format: PageImageFormat) -> ImageOrientation
         PageImageFormat::Png => png(data),
         PageImageFormat::WebP => webp(data),
         PageImageFormat::Tiff => tiff(data),
-        PageImageFormat::Avif | PageImageFormat::Bmp | PageImageFormat::Gif => {
-            ImageOrientation::Normal
-        }
+        PageImageFormat::Avif
+        | PageImageFormat::Bmp
+        | PageImageFormat::Gif
+        | PageImageFormat::Jxl => ImageOrientation::Normal,
     }
 }
 
@@ -223,7 +224,9 @@ pub fn for_image_hint(data: &[u8], format: ImageFormatHint) -> ImageOrientation 
         ImageFormatHint::Jpeg => jpeg(data),
         ImageFormatHint::Png => png(data),
         ImageFormatHint::WebP => webp(data),
-        ImageFormatHint::Avif | ImageFormatHint::Gif => ImageOrientation::Normal,
+        ImageFormatHint::Avif | ImageFormatHint::Gif | ImageFormatHint::Jxl => {
+            ImageOrientation::Normal
+        }
         ImageFormatHint::Unknown => tiff(data),
     }
 }

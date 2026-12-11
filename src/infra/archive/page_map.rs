@@ -331,7 +331,7 @@ pub(crate) fn build_folder_page_map_fast_lanes(
             };
         };
         let format_hint = match format_hint {
-            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP => format_hint,
+            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP | PageFormat::Jxl => format_hint,
             _ => {
                 return FolderPageMapFastLaneOutput {
                     status: FolderPageMapFastStatus::RequiresComplete,
@@ -842,6 +842,7 @@ pub(crate) fn page_map_format_for_name(name: &str) -> Option<PageFormat> {
         "bmp" => Some(PageFormat::Bmp),
         "tif" | "tiff" => Some(PageFormat::Tiff),
         "gif" => Some(PageFormat::Gif),
+        "jxl" => Some(PageFormat::Jxl),
         _ => None,
     }
 }

@@ -11,6 +11,136 @@ use crate::infra::image::orientation::{
     tiff as tiff_orientation, webp as webp_orientation,
 };
 
+/// Incremental JPEG XL header reader used by Page Map FAST. It stops at
+/// `BasicInfo`, before requesting frame output or allocating image pixels.
+pub struct JxlMetadataProbe {
+    decoder: jxl::api::JxlDecoder,
+    pending: Vec<u8>,
+    received: usize,
+    signature_checked: bool,
+    complete: bool,
+}
+
+impl JxlMetadataProbe {
+    pub fn new() -> Self {
+        Self {
+            decoder: jxl::api::JxlDecoder::new(jxl::api::JxlDecoderOptions::default()),
+            pending: Vec::new(),
+            received: 0,
+            signature_checked: false,
+            complete: false,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<MetadataProbeResult> {
+        if self.complete {
+            anyhow::bail!("JPEG XL metadata probe is already complete");
+        }
+        self.received = self
+            .received
+            .checked_add(bytes.len())
+            .context("JPEG XL metadata input length overflow")?;
+        self.pending.extend_from_slice(bytes);
+
+        if !self.signature_checked {
+            match jxl::api::check_signature(&self.pending) {
+                jxl::api::JxlSignature::NeedMoreInput { .. } => {
+                    return Ok(MetadataProbeResult::NeedMore);
+                }
+                jxl::api::JxlSignature::None => return Ok(MetadataProbeResult::Invalid),
+                jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container => {
+                    self.signature_checked = true;
+                }
+            }
+        }
+
+        let process = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut input = self.pending.as_slice();
+            let event = self.decoder.process(&mut input, None, None);
+            (event, input.len())
+        }));
+        let (event, remaining) = match process {
+            Ok(process) => process,
+            Err(_) => return Ok(MetadataProbeResult::Invalid),
+        };
+        let event = match event {
+            Ok(event) => event,
+            Err(_) => return Ok(MetadataProbeResult::Invalid),
+        };
+        let consumed = self.pending.len().saturating_sub(remaining);
+        self.pending.drain(..consumed);
+
+        match event {
+            jxl::api::Event::NeedMoreInput { .. } => Ok(MetadataProbeResult::NeedMore),
+            jxl::api::Event::BasicInfo => {
+                self.complete = true;
+                let info = self
+                    .decoder
+                    .basic_info()
+                    .context("JPEG XL basic info missing")?;
+                if info.animation.is_some() {
+                    return Ok(MetadataProbeResult::Invalid);
+                }
+                let (Ok(width), Ok(height)) =
+                    (u32::try_from(info.size.0), u32::try_from(info.size.1))
+                else {
+                    return Ok(MetadataProbeResult::Invalid);
+                };
+                if width == 0 || height == 0 {
+                    return Ok(MetadataProbeResult::Invalid);
+                }
+                Ok(MetadataProbeResult::Done {
+                    format: PageImageFormat::Jxl,
+                    width,
+                    height,
+                    bytes_touched: self.received.saturating_sub(self.pending.len()),
+                })
+            }
+            _ => Ok(MetadataProbeResult::Invalid),
+        }
+    }
+}
+
+pub fn probe_jxl_metadata(data: &[u8]) -> MetadataProbeResult {
+    if !matches!(
+        jxl::api::check_signature(data),
+        jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container
+    ) {
+        return MetadataProbeResult::Invalid;
+    }
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut decoder = jxl::api::JxlDecoder::new(jxl::api::JxlDecoderOptions::default());
+        let mut input = data;
+        let event = decoder.process(&mut input, None, None);
+        (decoder, event, input.len())
+    }));
+    let (decoder, remaining) = match parsed {
+        Ok((decoder, Ok(jxl::api::Event::BasicInfo), remaining)) => (decoder, remaining),
+        Ok((_, Ok(jxl::api::Event::NeedMoreInput { .. }), _)) => {
+            return MetadataProbeResult::NeedMore;
+        }
+        _ => return MetadataProbeResult::Invalid,
+    };
+    let Some(info) = decoder.basic_info() else {
+        return MetadataProbeResult::Invalid;
+    };
+    if info.animation.is_some() {
+        return MetadataProbeResult::Invalid;
+    }
+    let (Ok(width), Ok(height)) = (u32::try_from(info.size.0), u32::try_from(info.size.1)) else {
+        return MetadataProbeResult::Invalid;
+    };
+    if width == 0 || height == 0 {
+        return MetadataProbeResult::Invalid;
+    }
+    MetadataProbeResult::Done {
+        format: PageImageFormat::Jxl,
+        width,
+        height,
+        bytes_touched: data.len().saturating_sub(remaining),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetadataProbeResult {
     NeedMore,
@@ -489,6 +619,23 @@ pub fn read_image_metadata(data: &[u8]) -> Result<Option<(PageImageFormat, u32, 
         return Ok(Some((PageImageFormat::Gif, width, height)));
     }
 
+    if matches!(
+        jxl::api::check_signature(data),
+        jxl::api::JxlSignature::Codestream | jxl::api::JxlSignature::Container
+    ) {
+        return match probe_jxl_metadata(data) {
+            MetadataProbeResult::Done {
+                format,
+                width,
+                height,
+                ..
+            } => Ok(Some((format, width, height))),
+            MetadataProbeResult::NeedMore | MetadataProbeResult::Invalid => {
+                anyhow::bail!("JPEG XL basic image information is incomplete or invalid")
+            }
+        };
+    }
+
     let reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .context("image guess format")?;
@@ -556,6 +703,21 @@ pub fn read_image_metadata_lightweight_first(
             Err(_) => LightweightImageMetadataOutcome::FallbackRequired,
         },
         Some(PageImageFormat::WebP) => match probe_webp_metadata(data) {
+            MetadataProbeResult::Done {
+                format,
+                width,
+                height,
+                ..
+            } => LightweightImageMetadataOutcome::Ready {
+                format,
+                width,
+                height,
+            },
+            MetadataProbeResult::NeedMore | MetadataProbeResult::Invalid => {
+                LightweightImageMetadataOutcome::FallbackRequired
+            }
+        },
+        Some(PageImageFormat::Jxl) => match probe_jxl_metadata(data) {
             MetadataProbeResult::Done {
                 format,
                 width,

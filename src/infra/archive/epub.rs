@@ -179,7 +179,7 @@ pub(crate) fn build_book_page_map_fast_from_epub_reader(
             return EpubPageMapFastOutcome::RequiresComplete;
         };
         let format_hint = match format_hint {
-            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP => format_hint,
+            PageFormat::Jpeg | PageFormat::Png | PageFormat::WebP | PageFormat::Jxl => format_hint,
             _ => return EpubPageMapFastOutcome::RequiresComplete,
         };
         let raw = match reader.read_page_n(page.page_index) {
@@ -479,7 +479,7 @@ fn is_supported_image_path(path: &str, media_type: Option<&str>) -> bool {
     if let Some(media_type) = media_type {
         return matches!(
             media_type,
-            "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp"
+            "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp" | "image/jxl"
         );
     }
 
@@ -489,7 +489,7 @@ fn is_supported_image_path(path: &str, media_type: Option<&str>) -> bool {
             .unwrap_or("")
             .to_ascii_lowercase()
             .as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "jxl"
     )
 }
 
@@ -499,6 +499,7 @@ fn page_image_format_hint(page: &EpubImagePage) -> Option<PageImageFormat> {
         Some("image/png") => Some(PageFormat::Png),
         Some("image/gif") => Some(PageFormat::Gif),
         Some("image/webp") => Some(PageFormat::WebP),
+        Some("image/jxl") => Some(PageFormat::Jxl),
         Some(_) => None,
         None => match page
             .image_path
@@ -512,6 +513,7 @@ fn page_image_format_hint(page: &EpubImagePage) -> Option<PageImageFormat> {
             "png" => Some(PageFormat::Png),
             "gif" => Some(PageFormat::Gif),
             "webp" => Some(PageFormat::WebP),
+            "jxl" => Some(PageFormat::Jxl),
             _ => None,
         },
     }

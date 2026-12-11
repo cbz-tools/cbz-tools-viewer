@@ -430,6 +430,7 @@ cbz-viewer.exe "C:\path\to\page01.jpg"
 * PNG（静止画 / APNG、.png）
 * WebP（静止画 / アニメーション）
 * AVIF（.avif / .avifs）
+* JPEG XL（静止画のみ、`.jxl`）
 * BMP
 * TIFF
 * GIF（静止画 / アニメーション）
