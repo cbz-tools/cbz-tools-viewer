@@ -2,7 +2,7 @@
 
 # cbz-tools-viewer
 
-CBZ Viewer is a Windows comic book viewer. It opens CBZ, ZIP, RAR, CBR, and EPUB image books, as well as folders that contain images directly under them. The Library also lists supported video files.
+CBZ Viewer is a Windows comic book viewer. It opens CBZ, ZIP, RAR, CBR, 7z, CB7, and EPUB image books, as well as folders that contain images directly under them. The Library also lists supported video files.
 
 Selecting a video file opens it with the associated Windows application. CBZ Viewer does not play video.
 
@@ -110,6 +110,7 @@ It is also an offline application that does not require an internet connection.
 
 * CBZ / ZIP
 * RAR / CBR
+* 7z / CB7
 * EPUB image books
 
 Image-based EPUB books are supported. Text EPUB, reflow and CSS-based layouts, DRM-protected EPUB, audio, video, JavaScript, and SVG rendering are not supported.

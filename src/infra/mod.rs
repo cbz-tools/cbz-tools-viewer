@@ -1,5 +1,6 @@
 pub(crate) mod added_history_store;
 mod app_settings_store;
+pub(crate) mod display_language;
 pub(crate) use app_settings_store::app_settings_resolution::resolve_performance_settings;
 pub mod archive;
 pub mod cache;

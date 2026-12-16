@@ -6,9 +6,16 @@ use crate::domain::page_map::{BookPageMap, SourceRevision};
 use crate::infra::archive::epub::{
     EpubImageReader, EpubPageMapFastOutcome, build_book_page_map_fast_from_epub_reader,
 };
+#[cfg(feature = "rar")]
+use crate::infra::archive::page_map::RarPageMapFastStatus;
 use crate::infra::archive::page_map::{
     FolderPageMapFastStatus, FolderPageMapSlowOutcome, build_book_page_map_fast_from_folder_path,
     build_book_page_map_slow_from_folder_path, build_zip_page_map_fast,
+};
+#[cfg(feature = "rar")]
+use crate::infra::archive::rar::build_book_page_map_fast_from_rar_path;
+use crate::infra::archive::sevenz::{
+    SevenZPageMapFastStatus, build_book_page_map_fast_from_sevenz_path,
 };
 use crate::infra::archive::{BookSourceKind, book_source_kind};
 use crate::infra::cache::artifact_failure::{ArtifactFailureDiskCache, ArtifactKind};
@@ -91,12 +98,18 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
 
     match source_kind {
         BookSourceKind::Zip => bootstrap_zip_page_map(entry, revision, &cache, &failure_cache),
+        #[cfg(feature = "rar")]
+        BookSourceKind::Rar => bootstrap_rar_page_map(entry, revision, &cache, &failure_cache),
+        #[cfg(not(feature = "rar"))]
         BookSourceKind::Rar => {
             tracing::debug!(
                 path = %entry.path.display(),
-                "viewer page map bootstrap unavailable for rar/cbr cache miss"
+                "viewer page map bootstrap unavailable for rar/cbr without rar support"
             );
             ViewerPageMapMode::Unavailable
+        }
+        BookSourceKind::SevenZ => {
+            bootstrap_sevenz_page_map(entry, revision, &cache, &failure_cache)
         }
         BookSourceKind::Folder => {
             bootstrap_folder_page_map(entry, revision, &cache, &failure_cache)
@@ -110,6 +123,86 @@ pub fn bootstrap_viewer_page_map(entry: &BookMeta, map_make_skip: bool) -> Viewe
         }
         BookSourceKind::Epub => {
             bootstrap_epub_page_map(entry, revision, map_make_skip, &cache, &failure_cache)
+        }
+    }
+}
+
+fn bootstrap_sevenz_page_map(
+    entry: &BookMeta,
+    revision: SourceRevision,
+    cache: &Option<PageMapDiskCache>,
+    failure_cache: &Option<ArtifactFailureDiskCache>,
+) -> ViewerPageMapMode {
+    let fast = build_book_page_map_fast_from_sevenz_path(entry.path.as_ref());
+    tracing::debug!(
+        path = %entry.path.display(),
+        status = ?fast.status,
+        page_count = fast.pages.len(),
+        entry_index = ?fast.entry_index,
+        probe_bytes_received = fast.probe_bytes_received,
+        elapsed_ms = fast.elapsed.as_millis(),
+        "viewer 7z page-map fast complete"
+    );
+
+    match fast.status {
+        SevenZPageMapFastStatus::Ready => {
+            let page_map = BookPageMap::new(revision.clone(), fast.pages);
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    "viewer page map bootstrap 7z source changed before save"
+                );
+                return ViewerPageMapMode::Unavailable;
+            }
+
+            clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
+
+            if let Some(cache) = cache.as_ref() {
+                let page_map_bytes = page_map.encode_cache_bytes();
+                if cache
+                    .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
+                    .is_err()
+                {
+                    tracing::debug!(
+                        path = %entry.path.display(),
+                        "viewer page map bootstrap 7z cache save failed"
+                    );
+                }
+            }
+
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    "viewer page map bootstrap 7z source changed after save"
+                );
+                return ViewerPageMapMode::Unavailable;
+            }
+
+            tracing::debug!(
+                path = %entry.path.display(),
+                page_count = page_map.page_count(),
+                "viewer 7z page-map fast mapped"
+            );
+            ViewerPageMapMode::Mapped(Arc::new(page_map))
+        }
+        SevenZPageMapFastStatus::RequiresComplete(reason) => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                reason = ?reason,
+                "viewer page map bootstrap 7z fast requires complete"
+            );
+            // Viewer startup deliberately does not invoke Library SLOW or mark
+            // a terminal Page Map failure for an archive needing full decode.
+            ViewerPageMapMode::Unavailable
+        }
+        SevenZPageMapFastStatus::Failed(reason) => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                reason = ?reason,
+                "viewer page map bootstrap 7z fast failed"
+            );
+            mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
+            ViewerPageMapMode::Unavailable
         }
     }
 }
@@ -203,6 +296,86 @@ fn bootstrap_zip_page_map(
         "viewer page map bootstrap zip fast mapped"
     );
     ViewerPageMapMode::Mapped(Arc::new(page_map))
+}
+
+#[cfg(feature = "rar")]
+fn bootstrap_rar_page_map(
+    entry: &BookMeta,
+    revision: SourceRevision,
+    cache: &Option<PageMapDiskCache>,
+    failure_cache: &Option<ArtifactFailureDiskCache>,
+) -> ViewerPageMapMode {
+    let fast = build_book_page_map_fast_from_rar_path(entry.path.as_ref());
+    tracing::debug!(
+        path = %entry.path.display(),
+        status = ?fast.status,
+        page_count = fast.pages.len(),
+        entry_index = ?fast.entry_index,
+        probe_bytes_received = fast.probe_bytes_received,
+        elapsed_ms = fast.elapsed.as_millis(),
+        "viewer rar page-map fast complete"
+    );
+
+    match fast.status {
+        RarPageMapFastStatus::Ready => {
+            let page_map = BookPageMap::new(revision.clone(), fast.pages);
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    "viewer page map bootstrap rar source changed before save"
+                );
+                return ViewerPageMapMode::Unavailable;
+            }
+
+            clear_page_map_failure(failure_cache.as_ref(), entry, &revision);
+
+            if let Some(cache) = cache.as_ref() {
+                let page_map_bytes = page_map.encode_cache_bytes();
+                if cache
+                    .put_page_map_bytes_for_revision(&entry.id, &revision, &page_map_bytes)
+                    .is_err()
+                {
+                    tracing::debug!(
+                        path = %entry.path.display(),
+                        "viewer page map bootstrap rar cache save failed"
+                    );
+                }
+            }
+
+            if current_source_revision(entry.path.as_ref()) != Some(revision.clone()) {
+                tracing::debug!(
+                    path = %entry.path.display(),
+                    "viewer page map bootstrap rar source changed after save"
+                );
+                return ViewerPageMapMode::Unavailable;
+            }
+
+            tracing::debug!(
+                path = %entry.path.display(),
+                page_count = page_map.page_count(),
+                "viewer page map bootstrap rar fast mapped"
+            );
+            ViewerPageMapMode::Mapped(Arc::new(page_map))
+        }
+        RarPageMapFastStatus::RequiresComplete(reason) => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                reason = ?reason,
+                "viewer page map bootstrap rar fast requires complete"
+            );
+            // Viewer startup never runs the Library's SLOW completion path.
+            ViewerPageMapMode::Unavailable
+        }
+        RarPageMapFastStatus::Failed(reason) => {
+            tracing::debug!(
+                path = %entry.path.display(),
+                reason = ?reason,
+                "viewer page map bootstrap rar fast failed"
+            );
+            mark_page_map_failure(failure_cache.as_ref(), entry, &revision);
+            ViewerPageMapMode::Unavailable
+        }
+    }
 }
 
 fn bootstrap_folder_page_map(

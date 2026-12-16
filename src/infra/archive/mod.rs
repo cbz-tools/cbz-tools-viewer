@@ -4,6 +4,7 @@ pub mod epub;
 pub mod folder;
 pub mod page_map;
 pub mod rar;
+pub mod sevenz;
 pub mod zip;
 
 use anyhow::Result;
@@ -20,6 +21,7 @@ use zip_writer::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 pub enum BookSourceKind {
     Zip,
     Rar,
+    SevenZ,
     Epub,
     Folder,
     Unsupported,
@@ -60,6 +62,7 @@ pub fn open_book_reader(path: &Path) -> Result<Box<dyn BookReader>> {
     match book_source_kind(path) {
         BookSourceKind::Folder => Ok(Box::new(folder::FolderImageReader::open(path)?)),
         BookSourceKind::Rar => Ok(Box::new(rar::RarReader::open(path)?)),
+        BookSourceKind::SevenZ => Ok(Box::new(sevenz::SevenZReader::open(path)?)),
         BookSourceKind::Epub => Ok(Box::new(epub::EpubImageReader::open(path)?)),
         BookSourceKind::Zip | BookSourceKind::Unsupported => {
             Ok(Box::new(zip::ZipReader::open(path)?))
@@ -78,6 +81,7 @@ pub fn book_source_kind(path: &Path) -> BookSourceKind {
     match ext.to_ascii_lowercase().as_str() {
         "zip" | "cbz" => BookSourceKind::Zip,
         "rar" | "cbr" => BookSourceKind::Rar,
+        "7z" | "cb7" => BookSourceKind::SevenZ,
         "epub" => BookSourceKind::Epub,
         _ => BookSourceKind::Unsupported,
     }
@@ -92,6 +96,7 @@ pub fn viewer_page_display_labels(path: &Path) -> Result<Vec<String>> {
             Ok(zip::ZipReader::open(path)?.page_display_labels())
         }
         BookSourceKind::Rar => Ok(rar::RarReader::open(path)?.page_display_labels()),
+        BookSourceKind::SevenZ => Ok(sevenz::SevenZReader::open(path)?.page_display_labels()),
         BookSourceKind::Epub => Ok(epub::EpubImageReader::open(path)?.page_display_labels()),
     }
 }
@@ -105,6 +110,7 @@ pub fn viewer_page_entry_names(path: &Path) -> Result<Vec<String>> {
             Ok(zip::ZipReader::open(path)?.page_entry_names())
         }
         BookSourceKind::Rar => Ok(rar::RarReader::open(path)?.page_entry_names()),
+        BookSourceKind::SevenZ => Ok(sevenz::SevenZReader::open(path)?.page_entry_names()),
         BookSourceKind::Epub => Ok(epub::EpubImageReader::open(path)?.page_entry_names()),
     }
 }
@@ -116,9 +122,12 @@ pub fn collect_cbz_rebuild_archive_selection(
     let archive_entries = match book_source_kind(path) {
         BookSourceKind::Zip => zip::list_cbz_rebuild_entries(path)?,
         BookSourceKind::Rar => rar::list_cbz_rebuild_entries(path)?,
+        BookSourceKind::SevenZ => sevenz::list_cbz_rebuild_entries(path)?,
         BookSourceKind::Epub => anyhow::bail!("cbz rebuild does not support epub"),
         BookSourceKind::Folder => anyhow::bail!("cbz rebuild does not support folders"),
-        BookSourceKind::Unsupported => anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr"),
+        BookSourceKind::Unsupported => {
+            anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr/7z/cb7")
+        }
     };
 
     select_cbz_rebuild_archive_entries(archive_entries, delete_entries)
@@ -285,10 +294,24 @@ pub fn write_cbz_rebuild_tmp_archive(
                     anyhow::bail!("RAR support is disabled; rebuild with --features rar");
                 }
             }
+            BookSourceKind::SevenZ => {
+                let archive = sevenz::open_cbz_rebuild_archive(input_path, selection)?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(tmp_path)?;
+                created_tmp = true;
+                let writer = sevenz::write_cbz_rebuild_keep_entries(
+                    &archive,
+                    selection,
+                    ZipWriter::new(file),
+                )?;
+                writer.finish()?;
+            }
             BookSourceKind::Epub => anyhow::bail!("cbz rebuild does not support epub"),
             BookSourceKind::Folder => anyhow::bail!("cbz rebuild does not support folders"),
             BookSourceKind::Unsupported => {
-                anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr")
+                anyhow::bail!("cbz rebuild only supports zip/cbz/rar/cbr/7z/cb7")
             }
         }
         Ok(())

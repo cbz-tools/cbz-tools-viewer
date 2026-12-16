@@ -283,6 +283,7 @@ pub const LIBRARY_HUD_STYLE_DEFAULT: LibraryHudStyle = LibraryHudStyle::Default;
 pub const LIBRARY_CARD_SELECTION_STYLE_DEFAULT: LibraryCardSelectionStyle =
     LibraryCardSelectionStyle::Default;
 pub const VIEWER_OPEN_MODE_DEFAULT: ViewerOpenMode = ViewerOpenMode::Windowed;
+/// Preserve the historical fallback for existing settings files that omit this field.
 pub const READING_DIRECTION_DEFAULT: ReadingDirection = ReadingDirection::RightToLeft;
 
 pub const LIBRARY_WHEEL_SPEED_MIN: u16 = 1;
@@ -310,7 +311,7 @@ pub const SUPPORTED_THEME_NAMES: &[&str] = &[
 
 // ── AppSettings ───────────────────────────────────────────────────────────────
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     /// GPUI Kit theme name. Kept as a string so the selected registry theme is persisted verbatim.
     #[serde(default = "default_theme_name")]

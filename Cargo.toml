@@ -15,7 +15,7 @@ members = ["launcher"]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.5"
+version = "0.6.6"
 edition = "2024"
 authors = []
 description = "High-performance CBZ/ZIP/RAR manga viewer"
@@ -40,9 +40,12 @@ opt-level = 3            # 依存 crate は最適化（デコード・resize 速
 # ─── features ──────────────────────────────────────────────────────────────
 [features]
 gpui-ui = ["dep:gpui-kit"]
-default = ["gpui-ui", "rar", "avif", "zlib-ng"]
+default = ["gpui-ui", "rar", "sevenz", "avif", "zlib-ng"]
 # RAR support. Keep the product feature enabled by default; rars is pure Rust.
 rar = ["dep:rars"]
+# 7z / CB7 reading, Page Map, and CBZ rebuilding. Keep optional for the
+# existing feature-minimal build configurations.
+sevenz = ["dep:sevenz-turbo"]
 # AVIF デコード（libdav1d C ライブラリ必要 — vcvars 環境でのみ有効化）
 avif = ["image/avif-native"]
 # zlib-ng 高速展開（cmake + cl.exe 必要）
@@ -67,6 +70,7 @@ memmap2           = "0.9"
 flate2            = "1"   # 本番: --features zlib-ng で 2x 高速（cmake+cl.exe 必要）
 zip_writer        = { package = "zip", version = "9", default-features = false }
 rars              = { version = "=0.13.2", optional = true, default-features = false, features = ["encryption", "cjk-names"] }
+sevenz-turbo      = { version = "=0.31.4", optional = true, default-features = false, features = ["aes256", "native-crypto", "ppmd"] }
 
 # --- 画像 (§11, §8) ---
 image             = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
@@ -100,6 +104,7 @@ clipboard-win       = "5"
 raw-window-handle   = "0.6"
 windows             = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

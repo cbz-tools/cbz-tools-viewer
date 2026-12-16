@@ -724,6 +724,9 @@ impl SettingsWindow {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings == self.base_settings {
+            return true;
+        }
         if let Err(error) = self.settings.save_with_resources(&self.resources) {
             self.show_save_error(error, cx);
             return false;
@@ -769,6 +772,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AppSettings {
+        self.collect_editor_values(cx);
+        if self.settings == self.base_settings {
+            return latest;
+        }
         self.apply_external_settings(latest, window, cx)
     }
 

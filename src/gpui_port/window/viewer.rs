@@ -3209,6 +3209,7 @@ impl ViewerWindow {
                     crate::infra::archive::book_source_kind(doc.path()),
                     crate::infra::archive::BookSourceKind::Zip
                         | crate::infra::archive::BookSourceKind::Rar
+                        | crate::infra::archive::BookSourceKind::SevenZ
                 )
             })
     }
@@ -5240,7 +5241,7 @@ impl ViewerWindow {
         }
         if !self.can_delete_page_range() {
             let message = if self.has_library_capabilities() {
-                "Page deletion supports CBZ/ZIP/RAR/CBR only"
+                "Page deletion supports CBZ/ZIP/RAR/CBR/7z/CB7 only"
             } else {
                 "Page deletion requires a connected Library"
             };
@@ -5262,7 +5263,7 @@ impl ViewerWindow {
         }
         if !self.can_delete_page_range() {
             let message = if self.has_library_capabilities() {
-                "Page deletion supports CBZ/ZIP/RAR/CBR only"
+                "Page deletion supports CBZ/ZIP/RAR/CBR/7z/CB7 only"
             } else {
                 "Page deletion requires a connected Library"
             };

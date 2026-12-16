@@ -207,6 +207,7 @@ Next優先は、Next専用workerを確保し、Next dispatchを先に試すこ�
 ## Decode sizeとtarget layout
 
 SPADはPage Mapを新規作成しない。既存Page Map cacheがある場合だけ参照する。
+Viewer起動時のRAR / CBRまたは7z / CB7 FASTで保存されたPage Mapは後続の参照対象になり得るが、SPAD自身はそのFAST処理を呼び出さない。
 
 ```text
 Page Map cache hit
@@ -219,6 +220,8 @@ Page Map cache miss
 ```
 
 cache hit時のtarget decode sizeは、dispatchとtarget別budget算定で同じResolved decode targetから使用する。AUTOでresume pageが見開き右ページを指す場合は、表示単位のfirst pageをschedule anchorに補正する。
+
+隣接本が7z / CB7の場合も、SPADは保存済みPage Map cacheを読み取り専用で参照する。Library FAST / SLOWまたはViewer起動時FASTで作成されていない場合はcache missとして扱い、Page Mapなしの通常decodeへfallbackする。
 
 SPADは次を行わない。
 

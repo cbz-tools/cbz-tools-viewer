@@ -2,6 +2,11 @@
 
 All notable changes to **CBZ Viewer** are documented in this file.
 
+## [0.6.6] - 2026-12-16
+
+- Added support for 7z / CB7 archives.
+- Set the interface language and default reading direction from the operating system's display language on first launch.
+
 ## [0.6.5] - 2026-12-11
 
 ### Added

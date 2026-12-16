@@ -174,7 +174,7 @@ In either card view, Archive, image-folder, and image-file thumbnails play anima
 
 ### Static-image thumbnail scrubbing in card views
 
-For multi-page image books with an available Page Map, Static Scrub can be used on Archive, FolderBook, EPUB image book, and RAR/CBR entries. Multi-page books use the page axis even when a page is animated.
+For multi-page image books with an available Page Map, Static Scrub can be used on Archive, FolderBook, EPUB image book, RAR/CBR, and 7z/CB7 entries. Multi-page books use the page axis even when a page is animated.
 
 * Move left or right in the filename HUD area to scrub through all pages.
 * The page at the pointed position is shown in the thumbnail.
@@ -286,12 +286,12 @@ Book deletion is available in a Library-connected Viewer. Deleting an image fold
 ### Page deletion and archive rebuild
 
 This operation rewrites or replaces the archive.
-It is available only for ZIP/CBZ and RAR/CBR books opened in a Library-connected Viewer.
+It is available for ZIP/CBZ, RAR/CBR, and 7z/CB7 books opened in a Library-connected Viewer.
 FolderBook, EPUB, and ImageFile are not supported.
 
 When no deletion range is marked, right-click an image page and choose `Delete this page and rebuild archive (p.X)` to remove that exact page, including either side of a spread. It uses the same confirmation as range deletion. After a successful rebuild, the same Viewer reopens at the next surviving page, or the last remaining page when deleting from the tail. The rebuilt CBZ gets a fresh FAST Page Map before display so spread pairing is recalculated. If the archive was replaced but the Viewer cannot reopen it, the message says the archive was updated; do not retry the deletion.
 
-RAR/CBR rebuilds create a CBZ beside the source. If that CBZ already exists, it is left untouched and the rebuild is rejected.
+RAR/CBR and 7z/CB7 rebuilds create a CBZ beside the source. If that CBZ already exists, it is left untouched and the rebuild is rejected. The source archive is replaced only for ZIP/CBZ.
 
 You cannot delete all image pages.
 If the rebuild stops before replacing the original and the Viewer can confirm that the source is unchanged, the selected range is kept so you can retry. If the result is unconfirmed, check the archive in the Library before trying again.
@@ -344,7 +344,7 @@ Right-click the image display area to access filename-token actions, cover setti
 | Set this spread as cover | Use the two displayed pages in their left/right order; enabled only when two pages are actually displayed as a spread |
 | Reset cover setting | Restore the default first image |
 
-ZIP/CBZ, RAR/CBR, EPUB image books, and image folders (DIR) are supported in Library-connected / Snapshot Viewers. Standalone, Detached, and CLI Viewers do not show the cover-settings menu. The setting is saved per book without modifying the original archive or image files.
+ZIP/CBZ, RAR/CBR, 7z/CB7, EPUB image books, and image folders (DIR) are supported in Library-connected / Snapshot Viewers. Standalone, Detached, and CLI Viewers do not show the cover-settings menu. The setting is saved per book without modifying the original archive or image files.
 
 ### Reading direction
 
@@ -374,7 +374,9 @@ Animation images do not use some of the quality processing.
 
 You can switch between English and Japanese.
 
-The default is English.
+On the first launch, when no application settings file exists, the app uses the operating system's display language: Japanese for `ja` and English for other languages or when the display language cannot be read. It initializes the default reading direction to right-to-left for Japanese and left-to-right otherwise, then saves both values in the application settings.
+
+After initialization, UI language and default reading direction are independent settings. Changing the operating system language or UI language does not change the saved reading direction. Per-book direction overrides and EPUB/Kindle text reading direction keep their existing behavior.
 
 Changes take effect immediately.
 
@@ -418,6 +420,8 @@ The window title shows the file name of the current book.
 * ZIP
 * RAR
 * CBR
+* 7z
+* CB7
 * EPUB image books
 
 ### Image

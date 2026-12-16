@@ -1,4 +1,4 @@
-use crate::domain::app_settings::AppSettings;
+use crate::domain::app_settings::{AppSettings, ReadingDirection, UiLanguage};
 use crate::domain::performance::{PerformanceResources, PerformanceSettingsResolved};
 
 pub(crate) fn default_app_settings_for_resources(resources: &PerformanceResources) -> AppSettings {
@@ -7,6 +7,31 @@ pub(crate) fn default_app_settings_for_resources(resources: &PerformanceResource
     settings.viewer_l1_vram_cache_max_mb = defaults.l1_vram_cache_max_mib;
     settings.viewer_rgba_cache_max_mb = defaults.l2_ram_cache_max_mib;
     settings.viewer_background_worker_count = defaults.background_worker_count as u16;
+    settings
+}
+
+pub(crate) fn first_run_app_settings_for_resources(
+    resources: &PerformanceResources,
+    display_language: Option<&str>,
+) -> AppSettings {
+    let mut settings = default_app_settings_for_resources(resources);
+    let language = display_language
+        .and_then(|tag| tag.split(['-', '_']).next())
+        .unwrap_or_default();
+    match language.to_ascii_lowercase().as_str() {
+        "ja" => {
+            settings.ui_language = UiLanguage::Japanese;
+            settings.reading_direction = ReadingDirection::RightToLeft;
+        }
+        "en" => {
+            settings.ui_language = UiLanguage::English;
+            settings.reading_direction = ReadingDirection::LeftToRight;
+        }
+        _ => {
+            settings.ui_language = UiLanguage::English;
+            settings.reading_direction = ReadingDirection::LeftToRight;
+        }
+    }
     settings
 }
 

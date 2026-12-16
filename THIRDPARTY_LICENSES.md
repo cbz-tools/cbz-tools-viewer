@@ -215,3 +215,15 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## 7z / CB7 Rust decoder
+
+- Purpose: Reading 7z / CB7 archives, including Page Map generation and CBZ rebuilds
+- Package: `sevenz-turbo 0.31.4` (pinned in `Cargo.toml`)
+- License: Apache-2.0
+- Selected features: `aes256`, `native-crypto`, and `ppmd`; the crate's default features are disabled
+- Decoder dependencies: `lzma-turbo 0.12.2` and `ppmd-turbo 0.2.3` are Apache-2.0; RustCrypto `aes 0.9.4`, `cbc 0.2.1`, and `block-padding 0.4.2` are MIT OR Apache-2.0; `crc-turbo 1.11.2` is MIT OR Apache-2.0 AND Zlib
+- Excluded features: `aws-lc-crypto` (and its C/NASM build), `bzip2` / `bzip2-turbo` (LGPL-2.1-or-later), `compress`, and `util`
+- Native and unsafe code: `sevenz-turbo`, `lzma-turbo`, and `ppmd-turbo` contain unsafe Rust for decoder windows/allocations and codec SIMD; `lzma-turbo` also enables its `asm` feature with Rust inline/naked assembly. These crates do not add a separate native library or require an external NASM step; the existing CI NASM check remains for TurboJPEG.
+- CI: The default application feature set includes `sevenz`; the existing Windows release workflow compiles the core with the locked Rust toolchain and verifies MSVC and NASM for its other native dependencies. The selected 7z dependency features add no C build step.
+- Source: [sevenz-turbo](https://github.com/scryer-media/sevenz-turbo), [lzma-turbo](https://github.com/scryer-media/lzma-turbo), and [ppmd-turbo](https://github.com/scryer-media/ppmd-turbo)

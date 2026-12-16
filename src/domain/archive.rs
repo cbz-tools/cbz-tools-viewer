@@ -214,7 +214,7 @@ impl std::fmt::Display for CbzRebuildPlanError {
             Self::UnsupportedLibraryEntryKind => {
                 write!(
                     f,
-                    "cbz rebuild only supports zip/cbz/rar/cbr library archives"
+                    "cbz rebuild only supports zip/cbz/rar/cbr/7z/cb7 library archives"
                 )
             }
             Self::EpubNotSupported => write!(f, "cbz rebuild does not support epub"),
@@ -266,7 +266,7 @@ pub fn plan_cbz_rebuild_for_library_entry(
         }
     };
 
-    // ZIP/CBZ inputs are rebuilt in place with the same extension; RAR/CBR inputs are rebuilt as CBZ.
+    // ZIP/CBZ inputs are rebuilt in place. RAR/CBR and 7z/CB7 inputs become CBZ.
     let output_path = match input_path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -275,6 +275,11 @@ pub fn plan_cbz_rebuild_for_library_entry(
     {
         Some("zip") | Some("cbz") => input_path.clone(),
         Some("rar") | Some("cbr") => {
+            let mut path = input_path.clone();
+            path.set_extension("cbz");
+            path
+        }
+        Some("7z") | Some("cb7") => {
             let mut path = input_path.clone();
             path.set_extension("cbz");
             path

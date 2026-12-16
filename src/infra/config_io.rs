@@ -61,6 +61,32 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Atomically create a configuration file only when no file already exists.
+pub fn atomic_write_if_missing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let temp_path = unique_temp_path(path);
+    let result = (|| {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)?;
+            file.write_all(data)?;
+            file.flush()?;
+            file.sync_all()?;
+        }
+        install_file_if_missing(&temp_path, path)
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn unique_temp_path(path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +134,43 @@ fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
     if moved == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_file_if_missing(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let temp_wide: Vec<u16> = temp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: パスはこの呼出し中に生存する NUL 終端 UTF-16 文字列。
+    // REPLACE_EXISTING を指定しないため、同時に作られた既存設定を置き換えない。
+    let moved = unsafe {
+        MoveFileExW(
+            temp_wide.as_ptr(),
+            path_wide.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_file_if_missing(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(temp_path, path)?;
+    let _ = std::fs::remove_file(temp_path);
     Ok(())
 }
 

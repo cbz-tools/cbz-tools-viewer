@@ -84,7 +84,11 @@ impl AppSettings {
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                app_settings_resolution::default_app_settings_for_resources(resources)
+                let settings = app_settings_resolution::first_run_app_settings_for_resources(
+                    resources,
+                    crate::infra::display_language::preferred_ui_language().as_deref(),
+                );
+                return initialize_missing_settings(&path, settings, resources);
             }
             Err(err) => {
                 if should_log_settings_warning(&path, ("read_error", err.kind())) {
@@ -109,6 +113,10 @@ impl AppSettings {
         normalized.normalize_persisted_values();
         normalized.sanitize_external_tools();
         let path = Self::settings_path();
+        // A close without a settings change must preserve the original bytes of a partial file.
+        if app_settings_file_matches(&path, &normalized, resources) {
+            return Ok(());
+        }
         let backup_path = validate_settings_file_before_save(&path)?;
         let json = crate::domain::app_settings_codec::encode_settings_json(normalized)
             .map_err(|error| error.to_string())?;
@@ -179,6 +187,59 @@ impl AppSettings {
         local
             .join(crate::app_identity::app_data_dir())
             .join("settings.json")
+    }
+}
+
+fn app_settings_file_matches(
+    path: &Path,
+    expected: &AppSettings,
+    resources: &PerformanceResources,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let defaults = app_settings_resolution::default_app_settings_for_resources(resources);
+    let Ok(decoded) = crate::domain::app_settings_codec::decode_settings_json(&text, defaults)
+    else {
+        return false;
+    };
+    let Some(mut existing) = decoded.settings else {
+        return false;
+    };
+
+    app_settings_resolution::resolve_app_settings_for_resources(&mut existing, resources);
+    existing.normalize_persisted_values();
+    existing.sanitize_external_tools();
+    &existing == expected
+}
+
+fn initialize_missing_settings(
+    path: &Path,
+    settings: AppSettings,
+    resources: &PerformanceResources,
+) -> AppSettings {
+    let mut normalized = settings;
+    app_settings_resolution::resolve_app_settings_for_resources(&mut normalized, resources);
+    normalized.normalize_persisted_values();
+    normalized.sanitize_external_tools();
+    let json = match crate::domain::app_settings_codec::encode_settings_json(normalized.clone()) {
+        Ok(json) => json,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to encode initial app settings");
+            return normalized;
+        }
+    };
+
+    match crate::infra::config_io::atomic_write_if_missing(path, json.as_bytes()) {
+        Ok(()) => normalized,
+        Err(_error) if path.exists() => {
+            // Another launch may have created settings after the initial missing-file check.
+            AppSettings::load_with_resources(resources)
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to initialize app settings");
+            normalized
+        }
     }
 }
 

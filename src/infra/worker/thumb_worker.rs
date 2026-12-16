@@ -24,6 +24,9 @@ use crate::domain::thumbnail::Thumbnail;
 use crate::infra::archive::page_map::{
     RarPageMapFastStatus, build_book_page_map_fast_from_rar_path,
 };
+use crate::infra::archive::sevenz::{
+    SevenZPageMapFastStatus, build_book_page_map_fast_from_sevenz_path,
+};
 use crate::infra::archive::{
     BookReader, BookSourceKind, book_source_kind,
     epub::{EpubImageReader, EpubPageMapFastOutcome, build_book_page_map_fast_from_epub_reader},
@@ -3131,6 +3134,15 @@ fn is_permanent_thumb_error(
         return true;
     }
 
+    #[cfg(not(feature = "sevenz"))]
+    if _path
+        .map(|path| matches!(book_source_kind(path), BookSourceKind::SevenZ))
+        .unwrap_or(false)
+        || err_text.contains("7z support is disabled")
+    {
+        return true;
+    }
+
     // avif feature 無効時だけ AVIF を恒久失敗にする。feature 有効時は通常の decode error として扱う。
     #[cfg(not(feature = "avif"))]
     if matches!(image_format, Some(ImageFormatHint::Avif))
@@ -4312,7 +4324,6 @@ fn page_map_miss_deferred_for_task(
     task_generation: u64,
     page_map_cache: Arc<PageMapDiskCache>,
 ) -> Option<DeferredPageMap> {
-    #[cfg(feature = "rar")]
     let task_artifact_generation = shared.artifact_generation.load(Ordering::Relaxed);
     if task_generation != generation.load(Ordering::Relaxed)
         || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
@@ -4385,6 +4396,79 @@ fn page_map_miss_deferred_for_task(
         }
     }
 
+    if matches!(book_source_kind(&task.path), BookSourceKind::SevenZ) {
+        let started = Instant::now();
+        let output = build_book_page_map_fast_from_sevenz_path(&task.path);
+        tracing::debug!(
+            path = %task.path.display(),
+            status = ?output.status,
+            page_count = output.pages.len(),
+            entry_index = ?output.entry_index,
+            probe_bytes_received = output.probe_bytes_received,
+            probe_elapsed_ms = output.elapsed.as_millis(),
+            worker_elapsed_ms = started.elapsed().as_millis(),
+            "7z page-map fast lane complete"
+        );
+
+        if task_generation != generation.load(Ordering::Relaxed)
+            || task_artifact_generation != shared.artifact_generation.load(Ordering::Relaxed)
+            || !shared.is_book_artifact_current(&task.book_id, task.book_artifact_generation)
+            || !thumb_task_file_snapshot_matches(task)
+        {
+            return None;
+        }
+
+        match output.status {
+            SevenZPageMapFastStatus::Ready => {
+                return Some(DeferredPageMap::Ready(PageMapReadyPersistRequest {
+                    book_id: task.book_id.clone(),
+                    source_path: Arc::clone(&task.path),
+                    source_revision: source_revision.clone(),
+                    task_generation,
+                    task_artifact_generation,
+                    task_book_artifact_generation: task.book_artifact_generation,
+                    page_map: BookPageMap::new(source_revision.clone(), output.pages),
+                    page_map_cache,
+                }));
+            }
+            SevenZPageMapFastStatus::RequiresComplete(reason) => {
+                tracing::debug!(
+                    path = %task.path.display(),
+                    reason = ?reason,
+                    "7z page-map fast requires complete"
+                );
+                let request = build_page_map_complete_request(
+                    task,
+                    source_revision,
+                    shared,
+                    task_generation,
+                    page_map_cache,
+                );
+                return shared
+                    .page_map_coordinator
+                    .reserve_page_map_complete_request(&request)
+                    .then_some(DeferredPageMap::Complete { request });
+            }
+            SevenZPageMapFastStatus::Failed(reason) => {
+                tracing::debug!(
+                    path = %task.path.display(),
+                    reason = ?reason,
+                    "7z page-map fast failed"
+                );
+                shared
+                    .page_map_coordinator
+                    .record_page_map_terminal_failure(
+                        &task.book_id,
+                        source_revision,
+                        task_generation,
+                        task_artifact_generation,
+                        task.book_artifact_generation,
+                    );
+                return None;
+            }
+        }
+    }
+
     let request = build_page_map_complete_request(
         task,
         source_revision,
@@ -4416,7 +4500,11 @@ fn page_map_cache_miss_deferred_for_task(
     let source_kind = book_source_kind(&task.path);
     let is_page_map_supported_source = matches!(
         source_kind,
-        BookSourceKind::Folder | BookSourceKind::Zip | BookSourceKind::Rar | BookSourceKind::Epub
+        BookSourceKind::Folder
+            | BookSourceKind::Zip
+            | BookSourceKind::Rar
+            | BookSourceKind::SevenZ
+            | BookSourceKind::Epub
     );
     if !is_page_map_supported_source {
         return None;

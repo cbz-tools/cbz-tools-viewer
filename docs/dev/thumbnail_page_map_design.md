@@ -42,7 +42,7 @@ Library
 
 Library の差分scanによるサムネイル復旧と SLOW Page Map は別の責務である。
 Page Map はサムネイル成功を Page Map の失敗で取り消さず、Page Map の失敗で
-Library UX を壊さない。FAST / SLOW / RAR / CBR / PageMapCoordinator の設計は維持する。
+Library UX を壊さない。FAST / SLOW / RAR / CBR / 7z / CB7 / PageMapCoordinator の設計は維持する。
 
 ---
 
@@ -373,7 +373,7 @@ registry の所有権を守り、後者は古い source の結果を採用しな
 
 この並列制御はサムネイルの実行資源だけを扱う。Library の3秒周期差分scanは
 新規・変更 source を同じ Global 仲裁経路へ送る。同一 revision の恒久失敗は再試行しない。
-FAST / SLOW Page Map、PageMapCoordinator、RAR / CBR の SLOW 経路、Viewer が読書中に
+FAST / SLOW Page Map、PageMapCoordinator、RAR / CBR と7z / CB7のSLOW経路、Viewer が読書中に
 Page Map の有無を変えない制約は独立したPage Map設計に従う。Thumbnail のGlobal仲裁は
 SLOW Page Mapの責務や予約枠から分離する。
 
@@ -414,15 +414,24 @@ SLOWは全体を読み、実体に基づいて形式・寸法を取得し、解�
 ZIP構造・ローカルヘッダー・Deflate展開の読み取りエラーはFAST失敗として保持し、WebP probe結果で
 隠さない。FolderBook / EPUB は既存のFAST読み取り方式と読書順を保ったまま同じprobeを使う。
 
-RAR / CBR のFAST生成はLibraryだけで行う。非solid・非暗号化・単一volumeに限り、stored画像は
-memberの先頭から直接読み、圧縮RAR5 family画像は`rars`のnative streaming readerで寸法が確定した時点で
-readerをdropする。圧縮RAR4、solid / encrypted / multipart、JPEG / PNG / WebP以外、または
-1 MiB以内に確定できない本はRequiresCompleteとし、すべての部分結果を破棄して既存SLOWへ回す。
+RAR / CBR のFASTはLibraryとViewer起動時で同じbuilderを使う。非solid・非暗号化・単一volumeに限り、
+stored画像はmemberの先頭から直接読み、圧縮RAR5 family画像は`rars`のnative streaming readerで寸法が
+確定した時点でreaderをdropする。圧縮RAR4、solid / encrypted / multipart、JPEG / PNG / WebP以外、または
+1 MiB以内に確定できない本はRequiresCompleteとし、すべての部分結果を破棄する。Libraryは既存SLOWへ回すが、
+ViewerはUnavailableとして通常読書へ進み、SLOWも終端失敗保存も行わない。
 streaming readerはbuffered decode limit 0、decode workers 0、thread数1、dictionary上限64 MiB、reader
 workspace上限72 MiBで処理する。rars 0.13.2はRAR5とRAR7を同じ`Rar50Plus` familyとして公開し、
 正確なarchive versionを識別するAPIを持たないため、圧縮FASTはこのfamilyを対象にする。RAR7を除外するには
 rars側のversion APIが必要である。FASTは画像本文の完全性検査をしない。archive・I/O・decodeの実エラーと
 JPEG / PNGのinvalid headerはFailedとして保持し、SLOWへ置き換えない。
+
+7z / CB7 のFASTはLibraryとViewer起動時で同じbuilderを使う。非solid書庫のJPEG / PNG / WebPのみを対象にし、
+各entryの先頭を4 KiBずつBlockDecoderから読み、寸法が確定した時点でcallbackを止める。残りの画像payloadや
+ほかの圧縮blockをFAST中に展開しない。solid書庫、JPEG / PNG / WebP以外、または1 MiBのheader上限内に
+確定できない画像はRequiresCompleteとし、部分結果を破棄する。1スレッド、72 MiB decoder memory budget、
+64 MiB end header / unpacked header、16 GiB total declared output、1 entryあたり256 MiBの画像読み取り上限を
+使う。72 MiBはRARのdictionary上限・reader workspaceと同じ意味の制限ではなく、sevenz-turboがcoder chainと
+header parsingに適用するbudgetである。FASTは全体CRCを検証しない。
 
 ```text
 FAST Page Map
@@ -529,6 +538,9 @@ SLOW Page Mapでは、軽量メタデータだけではなく、より重い読�
 SLOW Page Map の予約・実行・完了通知は PageMapCoordinator で調整する。
 RAR / CBR のSLOWは、FASTがRequiresCompleteを返す本だけを扱う。FAST対象となるRAR/CBRを
 SLOW経路へ一般化せず、予約済みの低速枠は既存どおり維持する。
+7z / CB7 のSLOWもFASTがRequiresCompleteを返す本だけを扱い、既存PageMapCoordinatorの低速枠を使う。
+書庫を一度だけ逐次展開し、非画像entryはsinkへ流し、画像entryは全量読み込んでmetadata取得後に破棄する。
+完了までentryを読み切ってCRC・サイズを検証し、すべて成功した場合だけnatural sort後のPage Mapを保存する。書庫内に同名entryがある場合はPage Mapでは同順位をarchive indexで安定させる。CBZ再構築では出力名の曖昧さを避けるため拒否する。
 
 そのため、Library表示や読書開始を妨げてはいけない。
 
@@ -547,7 +559,7 @@ SLOW Page Map は、Page Map の補完処理であり、サムネイルの復旧
 
 ## Viewerでの利用
 
-Viewer は、起動時に利用可能な Page Map があれば使用する。
+Viewer は、有効な保存済み Page Map があれば起動時に優先して使用する。cache miss時は、形式別のbootstrap規則に従ってFASTを試行する。
 
 ```text
 Viewer起動
@@ -565,6 +577,28 @@ Viewer起動
               |     |
               |     +-- FAST不可 / RequiresComplete
               |           => Unavailable
+              |
+              +-- RAR / CBR
+                    |
+                    +-- FAST Ready
+                    |     => revisionを確認して保存、Mapped
+                    |
+                    +-- FAST RequiresComplete
+                    |     => Unavailable（SLOWへ進まない）
+                    |
+                    +-- FAST Failed
+                          => revisionが一致すれば終端失敗を保存、Unavailable
+              |
+              +-- 7z / CB7
+                    |
+                    +-- FAST Ready
+                    |     => revisionを確認し、保存後Mapped
+                    |
+                    +-- FAST RequiresComplete
+                    |     => Unavailable（SLOW / 恒久失敗保存なし）
+                    |
+                    +-- FAST Failed
+                          => 既存失敗契約、Unavailable
               |
               +-- FolderBook
                     |
@@ -589,9 +623,9 @@ Streaming 計画を session 開始時から安定させることである。
 これは FolderBook が常に SLOW という意味ではない。
 JPEG / PNG / WebP などFAST対応画像だけで構成される場合や、画像形式が混在していても全 page
 descriptor を FAST で取得できる場合は `Ready` となり、同期 SLOW は実行しない。
-この例外を ZIP / CBZ、RAR / CBR、EPUB などへ一般化しない。
+この同期SLOW例外を ZIP / CBZ、RAR / CBR、7z / CB7、EPUB などへ一般化しない。RAR / CBR と7z / CB7はViewer起動時にFASTだけを試行する。
 
-Viewer は、読書 session 開始後に SLOW Page Map 生成を開始しない。
+Viewer は、読書 session 開始後に Page Map を生成・差し替えしない。RAR / CBR と7z / CB7のFASTはsession開始前のbootstrapでのみ行い、RequiresCompleteの場合もViewerはSLOWを開始しない。
 FolderBook の同期 SLOW は ViewerState を構築する前の bootstrap 処理であり、
 読書中の background SLOW ではない。
 
@@ -626,6 +660,9 @@ ZIP / CBZ
   => archive内画像をnatural sortした順序
 
 RAR / CBR
+  => 画像名natural sort順（同順位はarchive index順）
+
+7z / CB7
   => 画像名natural sort順（同順位はarchive index順）
 
 FolderBook

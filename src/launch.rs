@@ -1,5 +1,7 @@
 use crate::infra::archive::folder::FolderImageReader;
-use crate::util::archive_path::{is_supported_archive_path, is_supported_image_path};
+use crate::util::archive_path::{
+    is_split_7z_volume_path, is_supported_archive_path, is_supported_image_path,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartupMode {
@@ -500,6 +502,12 @@ fn build_launch_mode(
     }
     if path.is_dir() {
         return build_directory_launch(state, path);
+    }
+    if path.is_file() && is_split_7z_volume_path(path.as_path()) {
+        anyhow::bail!(
+            "split 7z volumes (.7z.001 and later) are not supported: {}",
+            path.display()
+        );
     }
     if path.is_file() && is_supported_archive_path(path.as_path()) {
         return Ok(build_archive_launch(state, path));

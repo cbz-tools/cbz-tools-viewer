@@ -20,6 +20,9 @@ use crate::infra::archive::page_map::{
     ZipPageMapFastStatus, ZipPageMapSlowFailureReason, ZipPageMapSlowOutcome, ZipPageMapSlowReason,
     build_book_page_map_slow_from_zip_reader,
 };
+use crate::infra::archive::sevenz::{
+    SevenZPageMapSlowOutcome, build_book_page_map_slow_from_sevenz_path,
+};
 use crate::infra::archive::{
     BookSourceKind, book_source_kind, epub::build_book_page_map_slow_from_epub_path,
 };
@@ -678,6 +681,43 @@ impl PageMapCoordinator {
             }
             #[cfg(not(feature = "rar"))]
             BookSourceKind::Rar => {}
+            BookSourceKind::SevenZ => {
+                match build_book_page_map_slow_from_sevenz_path(
+                    &request.source_path,
+                    source_revision.clone(),
+                ) {
+                    SevenZPageMapSlowOutcome::Success(page_map) => {
+                        debug_assert!(!page_map.is_empty());
+                        self.complete_slow_page_map_success(
+                            &request,
+                            &key,
+                            &source_revision,
+                            page_map,
+                            Some(page_count),
+                            started,
+                        );
+                    }
+                    SevenZPageMapSlowOutcome::Failure(failure) => {
+                        if let Some(stale_reason) =
+                            self.page_map_stale_reason_from_slow_request(&request)
+                        {
+                            self.finish_page_map_stale(&request, &key, stale_reason);
+                            return;
+                        }
+                        tracing::debug!(
+                            id = %request.book_id.0.to_hex(),
+                            path = %request.source_path.display(),
+                            page_index = ?failure.page_index,
+                            entry_index = ?failure.entry_index,
+                            reason = ?failure.reason,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "7z page-map slow failed"
+                        );
+                        self.finish_page_map_terminal_failure(&request, &key);
+                    }
+                }
+                return;
+            }
             BookSourceKind::Epub => {
                 match build_book_page_map_slow_from_epub_path(
                     &request.source_path,

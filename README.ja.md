@@ -2,7 +2,7 @@
 
 # cbz-tools-viewer
 
-CBZ Viewer は、Windows 向けの漫画ビューアです。CBZ / ZIP / RAR / CBR / EPUB画像本と、直下に画像を持つフォルダを画像本として扱えます。Library では対応する動画ファイルも一覧表示できます。
+CBZ Viewer は、Windows 向けの漫画ビューアです。CBZ / ZIP / RAR / CBR / 7z / CB7 / EPUB画像本と、直下に画像を持つフォルダを画像本として扱えます。Library では対応する動画ファイルも一覧表示できます。
 
 動画ファイルを選択すると、Windows の関連付けアプリで開きます。CBZ Viewer 自体に動画再生機能はありません。
 
@@ -110,6 +110,7 @@ PC の CPU / RAM / VRAM に基づいて、先読み、キャッシュ、サム�
 
 * CBZ / ZIP
 * RAR / CBR
+* 7z / CB7
 * EPUB画像本
 
 画像主体の EPUB に対応しています。テキストEPUB、reflow layout、CSS layout再現、DRM保護されたEPUB、音声、動画、JavaScript、SVGの描画には対応していません。

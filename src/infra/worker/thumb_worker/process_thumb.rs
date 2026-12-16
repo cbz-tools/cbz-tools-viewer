@@ -69,7 +69,11 @@ pub(super) fn process_thumb(
     let is_epub = matches!(source_kind, BookSourceKind::Epub);
     let is_page_map_supported_source = matches!(
         source_kind,
-        BookSourceKind::Folder | BookSourceKind::Zip | BookSourceKind::Rar | BookSourceKind::Epub
+        BookSourceKind::Folder
+            | BookSourceKind::Zip
+            | BookSourceKind::Rar
+            | BookSourceKind::SevenZ
+            | BookSourceKind::Epub
     );
     let page_map_cache = if is_page_map_supported_source {
         shared.page_map_cache.as_ref()
@@ -157,11 +161,13 @@ pub(super) fn process_thumb(
     if is_folder_book || is_zip_like || is_epub {
         return process_source_specific_thumbnail(task, &mut context);
     }
-    let resized =
-        match decode_single_source_thumbnail(&task, matches!(source_kind, BookSourceKind::Rar)) {
-            Ok(resized) => resized,
-            Err(message) => return (*message, None),
-        };
+    let resized = match decode_single_source_thumbnail(
+        &task,
+        matches!(source_kind, BookSourceKind::Rar | BookSourceKind::SevenZ),
+    ) {
+        Ok(resized) => resized,
+        Err(message) => return (*message, None),
+    };
     let webp = img::encode_webp(&resized).ok();
 
     if context.generation.load(Ordering::Relaxed) != context.task_generation {
